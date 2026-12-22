@@ -1,0 +1,34 @@
+name: bulk-edge
+services:
+  edge:
+    build:
+      context: .
+      dockerfile: Dockerfile.edge
+    container_name: bulk-edge-research
+    environment:
+      EDGE_TOKEN: ${EDGE_TOKEN:?set independent Edge token}
+      EDGE_NEWS_URL: ${EDGE_NEWS_URL:-http://host.docker.internal:8099/feed.xml}
+      EDGE_OWNER: ${EDGE_OWNER:-}
+      EDGE_LIVE_ACCOUNT: ${EDGE_LIVE_ACCOUNT:-}
+      EDGE_DEVIN_ACCOUNT: ${EDGE_DEVIN_ACCOUNT:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8093:8093"
+    volumes:
+      - edge-state:/bulk-edge-data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 60s
+volumes:
+  edge-state:
+    name: bulk-edge-paper-state

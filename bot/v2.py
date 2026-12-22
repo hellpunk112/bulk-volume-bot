@@ -61,7 +61,7 @@ async def run(engine):
                 await asyncio.sleep(1)
 
 
-def make_app(token, engine, online=True):
+def make_app(token, engine, online=True, page=PAGE):
     if len(token) < 24 or not token.isascii():
         raise ValueError('Use an independent ASCII admin token of at least 24 characters')
 
@@ -78,7 +78,7 @@ def make_app(token, engine, online=True):
     app = web.Application(middlewares=[protect])
 
     async def index(req):
-        return web.FileResponse(PAGE)
+        return web.FileResponse(page)
 
     async def health(req):
         task = app.get('worker')
@@ -102,6 +102,13 @@ def make_app(token, engine, online=True):
                         makerShare=s['volumeMakerUsd']/volume if volume else None,
                         realizedCostPer100k=-s['realizedNetUsd']*100000/volume if volume else None,
                         equityCostPer100k=(s['startingEquityUsd']-engine.equity())*100000/volume if volume else None)
+        if getattr(engine,'edge',False):
+            data.update(name='BULK Edge', mode='paper', liveReadiness=engine.live_readiness,
+                        riskLimits=dict(capital=engine.config['paperEquityUsd'],
+                            gross=engine.config['maxGrossUsd'], perSymbol=engine.config['maxPerSymbolUsd'],
+                            dailyLossPct=engine.config['maxDailyLossPct'], drawdownPct=engine.config['maxDrawdownPct']),
+                        news=engine.news_guard.status() if engine.news_guard else None,
+                        pendingQuote=bool(engine.pending))
         return web.json_response(data)
 
     async def action(req):

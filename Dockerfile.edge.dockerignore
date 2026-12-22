@@ -1,0 +1,6 @@
+*
+!bot/
+!bot/*.py
+!static/
+!static/edge.html
+!Dockerfile.edge

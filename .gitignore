@@ -8,3 +8,9 @@ logs/
 node_modules/
 .venv/
 .v2.env
+.edge.env
+*.env
+wallet.json
+paper-state.json
+paper-state.tmp
+bulk-edge-data/
