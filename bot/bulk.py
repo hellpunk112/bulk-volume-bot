@@ -19,7 +19,7 @@ class BulkPublic:
         self.session = None
 
     async def __aenter__(self):
-        self.session = aiohttp.ClientSession(headers=UA)
+        self.session = aiohttp.ClientSession(headers=UA, trust_env=True)
         return self
 
     async def __aexit__(self, *args):
@@ -28,7 +28,7 @@ class BulkPublic:
 
     async def get(self, path, retries=4):
         if self.session is None:
-            self.session = aiohttp.ClientSession(headers=UA)
+            self.session = aiohttp.ClientSession(headers=UA, trust_env=True)
         last = None
         for attempt in range(retries):
             async with self._lock:
@@ -82,7 +82,7 @@ class BulkPublic:
         while True:
             try:
                 if self.session is None or self.session.closed:
-                    self.session = aiohttp.ClientSession(headers=UA)
+                    self.session = aiohttp.ClientSession(headers=UA, trust_env=True)
                 async with self.session.ws_connect(self.ws_url, heartbeat=25, timeout=15) as ws:
                     if status:
                         status(True)

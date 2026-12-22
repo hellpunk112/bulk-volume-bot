@@ -1,0 +1,12 @@
+*
+!bot/
+bot/*
+!bot/__init__.py
+!bot/config.py
+!bot/engine.py
+!bot/bulk.py
+!bot/balanced.py
+!bot/v2.py
+!static/
+static/*
+!static/v2.html

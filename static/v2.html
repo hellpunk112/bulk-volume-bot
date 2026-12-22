@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BULK • Volume V2</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#091015;color:#edf4f6;font:14px/1.5 system-ui,sans-serif;--line:#24313a;--dim:#9eafbd;--mint:#60ebbd}header,nav,.flex{display:flex;align-items:center;gap:14px;flex-wrap:wrap}header{border-bottom:1px solid var(--line);padding:17px max(5vw,calc(50vw - 570px));background:#0e171d}b{font-weight:650}.logo{background:var(--mint);color:#09241f;border-radius:10px;padding:8px 10px;font-weight:900;letter-spacing:-1px}header b{font-size:17px;letter-spacing:-.4px}.tag{font-size:11px;color:var(--mint);border:1px solid #236552;border-radius:6px;padding:3px 8px;letter-spacing:1px}.end{margin-left:auto}main{max-width:1190px;padding:30px 24px;margin:auto}h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:-1px}p,small,th,nav a{color:var(--dim)}nav{gap:24px;border-bottom:1px solid var(--line);margin:26px 0 20px}a{cursor:pointer;text-decoration:none;padding-bottom:12px}a.on{border-bottom:2px solid var(--mint);color:var(--mint)}button,input{border:1px solid #344650;border-radius:8px;padding:11px 15px;background:#18262e;color:inherit;font:inherit}button{cursor:pointer;font-weight:600}button:hover{border-color:var(--mint)}button.primary{background:var(--mint);color:#0a261f}input{width:100%;margin:22px 0 10px}form{margin:12vh auto 0;padding:32px;max-width:395px}form button{width:100%}form p{margin-top:9px}form,.card{background:#101a21;border:1px solid var(--line);border-radius:14px}.card{overflow:auto;margin-bottom:16px}h2{font-size:16px;padding:18px 20px}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.grid .card{padding:18px}.value{font:600 clamp(20px,2vw,28px)/1.8 ui-monospace,monospace;letter-spacing:-1px}.pos{color:var(--mint)}.neg,#error{color:#ff968b}.muted{color:var(--dim)}table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}td,th{padding:13px 20px;border-top:1px solid var(--line)}th{font-weight:500;background:#14212a;font-size:12px}td:first-child{white-space:nowrap}tr:hover{background:#18272e}.note{padding:20px;color:var(--dim);border-top:1px solid var(--line)}#error{margin:12px 0;overflow-wrap:anywhere}.bar{height:4px;background:#263741;border-radius:4px;margin-top:9px}.bar div{height:100%;background:var(--mint)}footer{color:var(--dim);font-size:12px;margin:18px 0}#feed{font-size:12px}svg{display:block}details{padding:16px}summary{cursor:pointer}@media(max-width:730px){main{padding:20px 14px}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.grid .card{padding:12px;margin-bottom:4px}.grid{margin-bottom:12px}td,th{padding:12px}nav{gap:16px;font-size:13px}header{gap:9px}header b{font-size:15px}.flex .end{margin:0}#feed{width:100%}button{padding:9px 11px}}
+</style></head><body>
+<header><div class="logo">BV</div><b>BULK Volume V2</b><span class="tag">PAPER</span><span class="end" id="feed"></span></header>
+<main>
+<form id="gate"><h1>Unlock dashboard</h1><p>Use the V2 access token from your server. This simulation has no wallet access.</p><input id="token" required type="password" aria-label="V2 access token" autocomplete="current-password" placeholder="V2 access token"><button class="primary">Open dashboard</button><p id="message" role="alert"></p></form>
+<section id="desk" hidden>
+<div class="flex"><div><h1>Balanced spreads</h1><p id="status"></p></div><div class="flex end"><button class="primary" id="toggle">Pause entries</button><button id="flat">Close all & pause</button><button id="lock">Lock</button></div></div>
+<div id="error" role="alert"></div>
+<nav><a href="#overview">Overview</a><a href="#scanner">Scanner</a><a href="#history">History</a><a href="#logs">Logs</a></nav>
+<div id="content"></div>
+<details class="card"><summary>Simulation rules</summary><p>Two pairs maximum, $50–200 per leg, $800 gross cap. Entry checks every 15 seconds. Each pair needs at least 10 historical observations and a positive estimated edge after costs. The model crosses the spread with 2 bps slippage per fill, plus 3.5 bps crypto or 1.5 bps equity fees. Funding uses the reported hourly rate. Exit targets are +0.6% and −0.5% of one leg, with a one-hour limit. Stale quotes delay exits. A 3% daily loss or 8% drawdown stops entries.</p></details>
+<footer>Simulated USD · Public BULK market data · No real orders · Times shown in your local time zone</footer>
+</section></main>
+<script>
+const $=id=>document.getElementById(id), money=x=>Number(x).toLocaleString('en-US',{style:'currency',currency:'USD'}), clock=t=>new Date(t).toLocaleTimeString(), esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'), pnl=x=>'<b class="'+(x<0?'neg':'pos')+'">'+money(x)+'</b>', sym=x=>esc(x).replaceAll('-USD',''), pair=r=>sym(r.long)+' / '+sym(r.short)
+let state,token='',busy=false
+const metric=(name,val,detail)=>'<div class="card"><p>'+name+'</p><div class="value">'+val+'</div><small>'+detail+'</small></div>'
+function table(title,cols,rows,empty){return '<div class="card"><h2>'+title+'</h2>'+(rows.length?'<table><thead><tr>'+cols.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>':'<div class="note">'+empty+'</div>')+'</div>'}
+function render(){
+ if(!state)return
+ const s=state,tab=location.hash||'#overview',trades=s.closedPairs.slice().reverse(),wins=trades.filter(x=>x.net>0).length
+ document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('on',a.hash===tab))
+ $('feed').textContent=(s.ws?'● Streaming':s.fresh?'● REST snapshots':'○ Awaiting quotes')+' · Updated '+clock(Date.now())
+ $('feed').className='end '+(s.fresh?'pos':'muted')
+ $('status').textContent=s.status+' · '+s.checks.length+' configured pairs · '+s.fresh+' fresh books'
+ $('toggle').textContent=s.paused?'Resume entries':'Pause entries'
+ $('toggle').disabled=s.halted
+ $('error').textContent=s.riskReason||s.error||''
+ const decisions=table('Latest entry check',['Pair','Decision','Estimated net'],s.decisions.map(d=>[sym(d.pair),esc(d.reason),d.edge==null?'—':pnl(d.edge)]),s.ready?'No eligible signals in the latest check.':'Waiting for the initial market scan.')
+ let html=''
+ if(tab==='#history')html=table('Recent closed pairs',['Long / short','Closed','Exit','Net'],trades.map(r=>[pair(r),esc(new Date(r.closed).toLocaleString()),esc(r.reason),pnl(r.net)]),'No simulated pairs closed yet.')
+ else if(tab==='#scanner')html=decisions+table('Watchlist',['Pair','Market','Coverage'],s.checks.map(r=>[sym(r.a)+' / '+sym(r.b),esc(r.group),s.ready&&[r.a,r.b].every(x=>s.symbols.includes(x))?'Selected':'Waiting']),'No pairs configured.')
+ else if(tab==='#logs')html=table('Activity',['Time','Event','Details'],s.logs.slice().reverse().map(r=>[clock(r.t),esc(r.level),esc(r.msg)]),'No events yet.')
+ else html='<div class="grid">'+metric('Paper equity',money(s.equity),money(s.gross)+' open exposure')+metric('Realized P&L',pnl(s.realizedNetUsd),money(s.feesUsd)+' fees · '+money(s.fundingUsd)+' funding')+metric('Volume today',money(s.dayVolumeUsd),money(s.volumeTotalUsd)+' all time')+metric('Net per $10k',s.volumeTotalUsd?pnl(10000*s.realizedNetUsd/s.volumeTotalUsd):'—',trades.length?Math.round(100*wins/trades.length)+'% wins · '+trades.length+' recent closes':'No closed pairs')+'</div>'+table('Open spreads',['Long / short','Leg size','Opened','Estimated exit P&L'],s.pairs.map(r=>[pair(r),money(r.target),clock(r.time),r.net==null?'—':pnl(r.net)]),'No positions open. The scanner waits for a positive edge after costs.')+decisions
+ $('content').innerHTML=html
+}
+function lock(){token='';state=null;$('desk').hidden=true;$('gate').hidden=false;$('content').replaceChildren();$('feed').textContent=''}
+async function refresh(action='state'){
+ if(!token||(busy&&action==='state'))return
+ busy=true
+ const current=token
+ try{
+ const r=await fetch('./api/'+action,{headers:{'X-V2-Token':token},method:action==='state'?'GET':'POST',signal:AbortSignal.timeout(7000)})
+ if(current!==token)return
+ if(r.status===401){lock();$('message').textContent='Check your V2 token.';return}
+ if(!r.ok)throw Error('Request failed ('+r.status+')')
+ const data=await r.json();if(current!==token)return
+ state=data;$('gate').hidden=true;$('desk').hidden=false;render()
+ }catch(e){$('message').textContent=$('error').textContent='Dashboard unavailable. '+e.message;$('feed').textContent='Disconnected · Data may be stale'}
+ finally{busy=false}
+}
+$('gate').onsubmit=e=>{e.preventDefault();token=$('token').value.trim();$('token').value='';refresh()}
+$('toggle').onclick=()=>refresh(state.paused?'resume':'pause')
+$('flat').onclick=()=>{if(confirm('Close every simulated position at the next fresh quote and pause entries?'))refresh('flatten')}
+$('lock').onclick=lock;onhashchange=render;setInterval(()=>refresh(),5000)
+</script></body></html>

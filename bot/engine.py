@@ -476,6 +476,7 @@ class PaperEngine:
                     s = book.get('symbol')
                     if s:
                         self.market(s)['book'] = apply_l2_delta(self.market(s).get('book'), book)
+                        self.market(s).update(bookAt=time.time(), source='ws')
                         self.refresh_quote(s)
                 elif typ == 'trades':
                     for tr in (data.get('trades') or []):
@@ -747,7 +748,7 @@ class PaperEngine:
             return len(values), m, win, conservative
 
         z_entry = self.live_spread_z_entry()
-        horizon = 12
+        horizon = getattr(self, 'evidence_hours', 12)
         z_window = 72 if n >= 120 else max(36, n // 2)
         rev_events = []
         cont_events = []
@@ -980,6 +981,9 @@ class PaperEngine:
         if eq > float(self.state.get('peakEquityUsd') or eq):
             self.state['peakEquityUsd'] = eq
 
+    def fill_rate(self, symbol, maker):
+        return self.fee_rate(maker)
+
     def fee_rate(self, maker):
         return float(self.config.get('makerFeeBps' if maker else 'takerFeeBps', 0)) / 10000
 
@@ -1076,7 +1080,7 @@ class PaperEngine:
             return None
         side = 1 if side > 0 else -1
         notional = qty * price
-        fee = notional * self.fee_rate(maker)
+        fee = notional * self.fill_rate(symbol, maker)
         self.state['feesUsd'] = float(self.state.get('feesUsd', 0)) + fee
         self.state['realizedNetUsd'] = float(self.state.get('realizedNetUsd', 0)) - fee
         self.record_volume(notional, maker)
@@ -1139,7 +1143,7 @@ class PaperEngine:
             # Close this exact lot directly so pair/strategy accounting stays intact.
             qty = float(lot['qty'])
             notional = qty * px
-            fee = notional * self.fee_rate(maker)
+            fee = notional * self.fill_rate(lot['symbol'], maker)
             pnl = int(lot['side']) * (px - float(lot['entry'])) * qty - fee
             self.state['feesUsd'] = float(self.state.get('feesUsd', 0)) + fee
             self.state['realizedNetUsd'] = float(self.state.get('realizedNetUsd', 0)) + pnl
@@ -2341,7 +2345,7 @@ class PaperEngine:
         except Exception:
             return 0.0, {}
 
-    def live_spread_choice(self, exclude=None, allowed_groups=None):
+    def live_spread_choice(self, exclude=None, allowed_groups=None, ranked=False):
         exclude = set(exclude or [])
         rows = {}
         for symbol in list(self.selected or []):
@@ -2378,10 +2382,13 @@ class PaperEngine:
         max_vol_ratio = float(self.config.get('liveSpreadMaxVolRatio', 3.0) or 3.0)
         crypto_fee = float(self.config.get('takerFeeBps', 3.5))
         idiosyncratic = {'ZEC-USD', 'PUMP-USD', 'MON-USD', 'HYPE-USD'}
+        candidates = []
         best = None
 
         def commit_candidate(candidate):
             nonlocal best
+            if ranked and candidate and float(candidate.get("feedbackAdjustment") or 0) > -0.65:
+                candidates.append(candidate)
             if candidate and (best is None or float(candidate.get('quality') or 0) > float(best.get('quality') or 0)):
                 best = candidate
 
@@ -2611,6 +2618,8 @@ class PaperEngine:
                 for candidate in pair_candidates:
                     commit_candidate(candidate)
 
+        if ranked:
+            return sorted(candidates, key=lambda row: row["quality"], reverse=True)
         if best is not None and float(best.get('feedbackAdjustment') or 0) <= -0.65:
             return None
         return best

@@ -1,0 +1,28 @@
+name: bulk-volume-v2
+services:
+  volume-v2:
+    build:
+      context: .
+      dockerfile: Dockerfile.v2
+    restart: unless-stopped
+    environment:
+      V2_TOKEN: ${V2_TOKEN:?Set an independent V2_TOKEN}
+    ports:
+      - "127.0.0.1:8092:8092"
+    volumes:
+      - paper-v2:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      options:
+        max-size: 5m
+        max-file: "2"
+volumes:
+  paper-v2:
