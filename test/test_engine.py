@@ -847,9 +847,16 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(e.state['pairs'][0]['id'],'orphan1')
 
     def test_live_volume_is_tracked_separately_from_paper_volume(self):
-        e = self.make()
+        from unittest.mock import AsyncMock
+        e, trader = self.make_live_spread_setup()
+        trader.account = 'acct'
+        e.live_state()['fillSyncStartNs'] = time.time_ns()
+        trader.account_fills = AsyncMock(return_value=[{
+            'timestamp': time.time_ns(), 'maker': 'acct', 'symbol': 'BTC-USD',
+            'amount': 1.25, 'price': 100.0, 'isBuy': True,
+        }])
         before = float(e.state.get('volumeTotalUsd') or 0)
-        e.live_record_volume(125.0, True, symbol='BTC-USD', qty=1.25, price=100.0, side=1)
+        asyncio.run(e.reconcile_live_fills(force=True))
         lv = e.live_state()
         self.assertEqual(float(e.state.get('volumeTotalUsd') or 0), before)
         self.assertEqual(lv['liveVolumeUsd'], 125.0)
@@ -858,6 +865,63 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(lv['liveTakerVolumeUsd'], 0.0)
         self.assertEqual(e.state['fills'][-1]['strategy'], 'live-mm')
         self.assertTrue(e.state['fills'][-1]['live'])
+
+    def test_fill_history_follows_pages_and_rejects_cursor_loops(self):
+        from unittest.mock import MagicMock, patch
+        from bot.wallet import account_fill_history
+
+        def page(rows, cursor):
+            response = MagicMock()
+            response.__aenter__.return_value.raise_for_status = MagicMock()
+            response.__aenter__.return_value.json.return_value = {
+                'data': rows, 'page': {'hasMore': bool(cursor), 'nextCursor': cursor},
+            }
+            return response
+
+        with patch('bot.wallet.aiohttp.ClientSession') as client:
+            post = MagicMock()
+            client.return_value.__aenter__.return_value.post = post
+            post.side_effect = [page([1], 'next'), page([2], None)]
+            self.assertEqual(asyncio.run(account_fill_history('acct')), [1, 2])
+            self.assertEqual(post.call_args.kwargs['json']['cursor'], 'next')
+            post.side_effect = [page([1], 'next'), page([2], 'next')]
+            with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                asyncio.run(account_fill_history('acct'))
+
+    def test_halted_fill_replay_repairs_legacy_totals_and_survives_restart(self):
+        import json
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock
+        midnight = int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * 10**9
+        rows = [{'timestamp': midnight - 1, 'sequence': i, 'symbol': 'BTC-USD',
+                 'maker': 'acct', 'price': 100, 'amount': 1} for i in range(601)]
+        rows.append({'timestamp': midnight, 'sequence': 601, 'symbol': 'ETH-USD',
+                     'taker': 'acct', 'price': 50, 'amount': 2, 'fee': -0.03})
+        e, trader = self.make_live_spread_setup()
+        trader.account = 'acct'
+        trader.account_fills = AsyncMock(return_value=rows + [rows[0], dict(rows[-1], taker='other')])
+        e.state['halted'] = True
+        e.live_state().update({'processedFillKeys': list(range(600)), 'liveVolumeUsd': 999999,
+                               'liveTrackingStartNs': midnight - 2, 'fillSyncStartNs': midnight})
+        for _ in range(3):
+            asyncio.run(e.reconcile_live_fills(force=True))
+            lv = e.live_state()
+            self.assertEqual(lv['liveVolumeUsd'], 60200)
+            self.assertEqual(lv['liveDayVolumeUsd'], 100)
+            self.assertEqual(lv['liveMakerVolumeUsd'], 60100)
+            self.assertEqual(lv['liveFeesUsd'], 0.03)
+            self.assertEqual(len(e.state['fills']), 300)
+            self.assertTrue(e.state['halted'])
+            self.assertNotIn('processedFillKeys', lv)
+            e.state = json.loads(json.dumps(e.state))
+        trader.account_fills.return_value = rows[:2]
+        asyncio.run(e.reconcile_live_fills(force=True))
+        self.assertEqual(e.live_state()['liveVolumeUsd'], 60200)
+        self.assertIn('lastFillSyncError', e.live_state())
+        trader.account_fills.return_value = rows + [dict(rows[-1], sequence=602)]
+        asyncio.run(e.reconcile_live_fills(force=True))
+        self.assertEqual(e.live_state()['liveDayVolumeUsd'], 200)
+        self.assertAlmostEqual(e.live_state()['liveFeesUsd'], 0.06)
 
     def test_live_spread_takes_configured_two_dollar_profit_before_minimum_hold(self):
         import time as _time
