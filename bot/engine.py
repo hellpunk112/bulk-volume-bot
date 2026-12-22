@@ -3037,15 +3037,9 @@ class PaperEngine:
         except Exception:
             pass
 
-    async def live_spread_place_entry(self, st, pair, choice, target_usd):
+    async def live_spread_place_entry(self, st, pair, choice, target_usd, price, qty):
         first = choice['first']
         first_side = 1 if first == choice.get('long') else -1
-        price, qty = self.live_price_qty(first, first_side, target_usd, volume_entry=self.spread_volume_mode())
-        meta = self.market(first).get('meta') or {}
-        if not price or not qty or qty * price < float(meta.get('minNotional') or 0):
-            st['cooldownUntil'] = time.time() + 120
-            self.log('info', f'LIVE SPREAD could not build a valid passive entry for {first}')
-            return False
         try:
             await self.ensure_live_leverage(choice['long'])
             await self.ensure_live_leverage(choice['short'])
@@ -4089,6 +4083,13 @@ class PaperEngine:
             if reason:
                 blocked.append(f"{choice['pairDefinition']}: {reason}")
                 continue
+            first = choice['first']
+            side = 1 if first == choice['long'] else -1
+            price, qty = self.live_price_qty(first, side, target, volume_entry=self.spread_volume_mode())
+            meta = self.market(first).get('meta') or {}
+            if not price or not qty or qty * price < float(meta.get('minNotional') or 0):
+                blocked.append(f'{first} below venue minimum after rounding')
+                continue
             break
         else:
             lv['lastError'] = 'spread entry blocked: ' + blocked[0]
@@ -4099,7 +4100,7 @@ class PaperEngine:
         pair = {'pairId': f'sp-{now_ms()}-{len(pairs)+1}', 'phase': 'idle', 'economics': econ, 'sizing': sizing, 'pairGroup': choice.get('pairGroup'), 'randomMinLegUsd': min_leg_usd, 'randomMaxLegUsd': max_leg_usd, 'correlation': choice.get('correlation'), 'hedgeFeeBps': choice.get('hedgeFeeBps'), 'pairDefinition': choice.get('pairDefinition'), 'regimeMode': choice.get('regimeMode'), 'spreadZScore': choice.get('spreadZScore'), 'spreadDriftZ': choice.get('spreadDriftZ'), 'meanReversion': choice.get('meanReversion'), 'volRatio': choice.get('volRatio'), 'volExpansion': choice.get('volExpansion'), 'spreadVolBps': choice.get('spreadVolBps'), 'betaSpreadVolBps': choice.get('betaSpreadVolBps'), 'beta': choice.get('beta'), 'betaZscore': choice.get('betaZscore'), 'structuralBreak': choice.get('structuralBreak'), 'structuralBreakZ': choice.get('structuralBreakZ'), 'spreadShortDriftZ': choice.get('spreadShortDriftZ'), 'expectedEvidenceZ': choice.get('expectedEvidenceZ'), 'expectedEvidenceSamples': choice.get('expectedEvidenceSamples'), 'expectedEvidenceWinRate': choice.get('expectedEvidenceWinRate'), 'conditionalReversionMeanZ': choice.get('conditionalReversionMeanZ'), 'conditionalContinuationMeanZ': choice.get('conditionalContinuationMeanZ'), 'betaStable': choice.get('betaStable'), 'residualBetaGap': choice.get('residualBetaGap'), 'spreadModelVersion': 2, 'entrySpreadDataReady': True}
         if float(sizing.get('sizeFactor') or 1) < 0.999:
             self.log('info', f'LIVE SPREAD dynamic size reduced to ${target:.2f} for liquidity/volatility/exposure')
-        if await self.live_spread_place_entry(st, pair, choice, target):
+        if await self.live_spread_place_entry(st, pair, choice, target, price, qty):
             pairs.append(pair)
             self.live_spread_sync_root(st)
         self.mark_dirty()
