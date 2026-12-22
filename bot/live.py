@@ -8,6 +8,8 @@ import struct
 
 import aiohttp
 
+from .wallet import account_fill_history, account_history
+
 REST = 'https://mainnet-api1.bulk.trade/api/v1'
 
 B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
@@ -129,22 +131,12 @@ class LiveTrader:
     async def account_fills(self):
         if not self.account:
             raise RuntimeError('wallet not connected')
-        async with aiohttp.ClientSession() as s:
-            async with s.post(REST + '/account', json={'type': 'fills', 'user': self.account}, timeout=12) as r:
-                data = await r.json()
-        if isinstance(data, dict):
-            return data.get('data') or []
-        return data or []
+        return await account_fill_history(self.account)
 
     async def account_positions_history(self):
         if not self.account:
             raise RuntimeError('wallet not connected')
-        async with aiohttp.ClientSession() as s:
-            async with s.post(REST + '/account', json={'type': 'positions', 'user': self.account}, timeout=12) as r:
-                data = await r.json()
-        if isinstance(data, dict):
-            return data.get('data') or []
-        return data or []
+        return await account_history(self.account, 'positions')
 
     async def cancel(self, symbol, order_id):
         return await self.submit(self.sign({'type': 'cancel', 'symbol': symbol, 'order_id': order_id}))

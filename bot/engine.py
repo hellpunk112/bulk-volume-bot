@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from .bulk import apply_l2_delta, levels, microprice, mid
 from .config import STATE_FILE, load_config, save_config
+from .wallet import account_executions
 
 INDEX_ASSETS = set('SPX SP500 SPY NDX NASDAQ NASDAQ100 QQQ DJI DOW RUSSELL RUT RTY XYZ100 US500 US100 US30 US2000 NAS100 DE30 DE40 UK100 FTSE JP225 NI225 NIKKEI HSI KOSPI KOSPI200 EU50 SX5E FRA40 ES35 IBEX AEX SMI'.split())
 RWA_ASSETS = set('AAPL NVDA TSLA META GOOGL GOOG AVGO INTC MU MSTR MSFT AMZN AMD NFLX CRM ORCL PLTR COIN HOOD BABA NIO LI XPEV RIVN LCID GM JPM GS MA PYPL SQ SHOP UBER ABNB DIS WMT COST NKE SNDK WDC STX ANET PANW CRWD SNOW DDOG NET MDB TEAM OKTA ZS IONQ RGTI QBTS PATH SOFI MARA RIOT CLSK HUT CRCL URI UNITREE SKHYNIX SKHX ASML TSM LRCX KLAC AMAT MRVL TXN QCOM COHR LITE DELL HPE HPQ IBM CSCO GLW VRT LLY PFE JNJ UNH XOM CVX SLB HAL OXY COP DVN FANG VLO MPC PSX WMB KMI ET EPD OKE TRP ENB MPLX PAA WDS BK BLK SCHW MS BAC WFC C AXP USB PNC TFC COF ALL TRV PGR CB AIG MET PRU AFL CME ICE NDAQ CBOE MSCI SPGI MCO FIS GPN ADP INTU CDNS SNPS ANSS FTNT SMH SOXX XLE XLF XLK XBI ARKK TLT GLD SLV USO UNG BITO KRE XOP XHB ITB FBT FXI EWZ EEM VWO AGG HYG LQD SHY IEF BIL SGOV GDX GDXJ URA URNM TAN REMX GOLD SILVER WTI OIL BRENT COPPER PLATINUM PALLADIUM NATGAS NG CORN WHEAT SOYBEANS COCOA SUGAR COFFEE COTTON ALUMINUM ZINC NICKEL XAUUSD XAGUSD EURUSD GBPUSD USDJPY USDCHF AUDUSD USDCAD NZDUSD EURJPY GBPJPY AUDJPY EURGBP USDSEK USDNOK DXY'.split())
@@ -1508,79 +1509,65 @@ class PaperEngine:
             return float(qty)
         return max(0.0, math.floor(float(qty) / inc + 1e-8) * inc)
 
-    def live_record_volume(self, notional, maker, symbol=None, qty=None, price=None, side=None, fee=None, actual=False, fill_time=None):
-        notional = float(notional or 0)
-        if notional <= 0:
-            return
-        fee = float(fee) if fee is not None else notional * self.fee_rate(maker)
-        lv = self.live_state()
-        if not lv.get('liveTrackingStartNs'):
-            lv['liveTrackingStartNs'] = int(fill_time or now_ms()) * 1e6
-        lv['liveVolumeUsd'] = float(lv.get('liveVolumeUsd', 0)) + notional
-        lv['liveDayVolumeUsd'] = float(lv.get('liveDayVolumeUsd', 0)) + notional
-        key = 'liveMakerVolumeUsd' if maker else 'liveTakerVolumeUsd'
-        lv[key] = float(lv.get(key, 0)) + notional
-        lv['liveFeesUsd'] = float(lv.get('liveFeesUsd', 0)) + fee
-        if symbol and qty and price:
-            self.state.setdefault('fills', []).append({
-                't': int(fill_time or now_ms()), 'strategy': 'live-mm', 'symbol': symbol,
-                'side': 'buy' if (side or 0) > 0 else 'sell', 'qty': float(qty),
-                'price': float(price), 'notional': notional, 'fee': fee, 'maker': bool(maker), 'live': True,
-                'actual': bool(actual),
-            })
-            self.state['fills'] = self.state['fills'][-300:]
-        self.mark_dirty()
-
     async def reconcile_live_fills(self, force=False):
-        """Accurately count exchange executions instead of intended order prices.
+        """Replace totals from the selected account's complete execution history.
 
-        Older deployments already counted estimated fills, so the first sync starts a
-        cursor at migration time and only new executions are added. Processed fill keys
-        are persisted across restarts.
+        The old 600-key cache could replay older fills indefinitely. Rebuild from
+        tracking start (including pre-migration executions), retaining only the
+        most recent rows for display and partial-close accounting.
         """
-        if not self.live_ready() or not self.live_trader or not hasattr(self.live_trader, 'account_fills'):
+        if not self.live_ready() or not hasattr(self.live_trader, 'account_fills'):
             return
         lv = self.live_state()
+        account = self.live_trader.account
         now = time.time()
-        if not force and now - float(lv.get('fillSyncAt') or 0) < 12:
+        same_account = lv.get('fillAccount') == account
+        if not force and lv.get('fillSyncAccount') == account and now - float(lv.get('fillSyncAt') or 0) < 12:
             return
+        lv['fillSyncAccount'] = account
         lv['fillSyncAt'] = now
-        if not lv.get('fillSyncStartNs'):
-            lv['fillSyncStartNs'] = time.time_ns()
-            self.mark_dirty()
-            return
+        start_ns = int(lv.get('liveTrackingStartNs') or lv.get('fillSyncStartNs') or time.time_ns())
+        lv['liveTrackingStartNs'] = start_ns
         try:
-            rows = await self.live_trader.account_fills()
-        except Exception as e:
-            lv['lastFillSyncError'] = str(e)[:180]
+            rows = await asyncio.wait_for(self.live_trader.account_fills(), timeout=12)
+            if account != self.live_trader.account:
+                return
+            fills = sorted(account_executions(rows, account, start_ns), key=lambda x: x['timestampNs'])
+            previous_count = lv.get('liveFillCount', 0) if same_account else 0
+            if not lv.get('fillAccount'):
+                # Even inflated counters retain a lower bound from unique cached keys.
+                previous_count = len(set(lv.get('processedFillKeys') or []))
+            if len(fills) < previous_count:
+                raise ValueError('BULK returned incomplete fill history')
+        except Exception as exc:
+            lv['lastFillSyncError'] = str(exc)[:180] or type(exc).__name__
             return
+
+        today = day_key()
+        maker = math.fsum(x['notional'] for x in fills if x['maker'])
+        taker = math.fsum(x['notional'] for x in fills if not x['maker'])
+        daily = math.fsum(x['notional'] for x in fills if day_key(x['t']) == today)
+        # A flat account's execution cash flow independently verifies whether
+        # position history already contains the economic result of every leg.
+        quantities = {}
+        for fill in fills:
+            sign = 1 if fill['side'] == 'buy' else -1
+            quantities.setdefault(fill['symbol'], []).append(sign * fill['qty'])
+        flat = bool(fills) and all(abs(math.fsum(q)) < 1e-10 for q in quantities.values())
+        cash = math.fsum(x['notional'] if x['side'] == 'sell' else -x['notional'] for x in fills)
+        recent = [x for x in self.state.get('fills', []) if not x.get('live')]
+        recent.extend({**x, 'strategy': 'live-mm', 'live': True, 'actual': True} for x in fills[-300:])
+        self.state['fills'] = sorted(recent, key=lambda x: x['t'])[-300:]
+        lv.update({
+            'fillAccount': account, 'liveFillCount': len(fills),
+            'liveVolumeUsd': maker + taker, 'liveMakerVolumeUsd': maker, 'liveTakerVolumeUsd': taker,
+            'liveDayKey': today, 'liveDayVolumeUsd': daily,
+            'liveFeesUsd': math.fsum(x['fee'] for x in fills),
+            'flatFillCashUsd': cash if flat else None,
+        })
+        lv.pop('processedFillKeys', None)
         lv.pop('lastFillSyncError', None)
-        account = getattr(self.live_trader, 'account', '') or getattr(self.wallet_store, 'owner', '')
-        processed = list(lv.get('processedFillKeys') or [])
-        seen = set(processed)
-        added = []
-        for x in sorted(rows or [], key=lambda r: int(r.get('timestamp') or 0)):
-            if int(x.get('timestamp') or 0) < int(lv.get('fillSyncStartNs') or 0):
-                continue
-            if account and x.get('maker') != account and x.get('taker') != account:
-                continue
-            key = ':'.join(str(x.get(k, '')) for k in ('timestamp', 'sequence', 'symbol', 'amount', 'price', 'orderIdMaker', 'orderIdTaker'))
-            if key in seen:
-                continue
-            seen.add(key)
-            added.append(key)
-            maker = x.get('maker') == account
-            qty = float(x.get('amount') or 0)
-            price = float(x.get('price') or 0)
-            if qty > 0 and price > 0:
-                self.live_record_volume(
-                    qty * price, maker, symbol=x.get('symbol'), qty=qty, price=price,
-                    side=1 if x.get('isBuy') else -1, fee=-float(x.get('fee') or 0), actual=True,
-                    fill_time=int(int(x.get('timestamp') or 0) / 1e6),
-                )
-        if added:
-            lv['processedFillKeys'] = (processed + added)[-600:]
-            self.mark_dirty()
+        self.mark_dirty()
 
     def build_closed_position_groups(self, rows, spread_rows=None):
         rows = sorted(list(rows or []), key=lambda x: int(x.get('closeTimeNs') or 0), reverse=True)
@@ -1757,8 +1744,10 @@ class PaperEngine:
             return
         lv['economicSyncAt'] = now
         try:
-            rows = await self.live_trader.account_positions_history()
+            rows = await asyncio.wait_for(self.live_trader.account_positions_history(), timeout=12)
             account = await self.live_account()
+            if not account or account.get('error'):
+                raise ValueError('Incomplete account snapshot')
         except Exception as e:
             lv['lastEconomicSyncError'] = str(e)[:180]
             return
@@ -1785,10 +1774,25 @@ class PaperEngine:
             })
         spread_state = self.live_state().get('spread') or {}
         spread_closed = spread_state.get('closedPairs') or []
+        # A missing close timestamp can occur when BULK groups multiple trades.
+        # Adding a synthetic leg would double count PnL already in those rows.
+        fill_cash = lv.get('flatFillCashUsd')
+        fully_accounted = (
+            fill_cash is not None and not account.get('positions')
+            and lv.get('fillAccount') == self.live_trader.account
+            and math.isclose(math.fsum(r['realizedPnlUsd'] for r in closed_rows), fill_cash, abs_tol=0.0001)
+            and math.isclose(math.fsum(r['feesUsd'] for r in closed_rows), -lv['liveFeesUsd'], abs_tol=0.0001)
+        )
         fallback_rows = self.spread_pair_fill_fallback_rows(closed_rows, spread_closed)
+        if fully_accounted:
+            # A fee-free scratch leg contributes no cash but is still needed
+            # to pair its counterpart with the original spread close.
+            fallback_rows = [row for row in fallback_rows
+                             if abs(row['netUsd']) < 1e-10 and not row.get('feesUsd')]
         if fallback_rows:
             closed_rows.extend(fallback_rows)
-            closed_net += sum(float(x.get('netUsd') or 0) for x in fallback_rows)
+            if not fully_accounted:
+                closed_net += sum(float(x.get('netUsd') or 0) for x in fallback_rows)
         closed_rows = sorted(closed_rows, key=lambda x: int(x.get('closeTimeNs') or 0))
         lv['closedPositions'] = closed_rows[-40:]
         groups = self.build_closed_position_groups(closed_rows[-40:], spread_closed)
@@ -2787,7 +2791,9 @@ class PaperEngine:
         return target, {'factors': factors, 'sizeFactor': target / float(base_usd or target or 1)}
 
     @staticmethod
-    def live_fill_key(fill):
+    def live_fill_key(fill, legacy=False):
+        if not legacy and fill.get('timestampNs') and fill.get('sequence') is not None:
+            return f"{fill['timestampNs']}:{fill['sequence']}:{fill['symbol']}"
         return ':'.join(str(fill.get(k, '')) for k in ('t', 'symbol', 'side', 'qty', 'price', 'maker'))
 
     def live_spread_correct_realized_events(self, pair, realized):
@@ -2823,7 +2829,7 @@ class PaperEngine:
             candidates = []
             for fill in fills:
                 key = self.live_fill_key(fill)
-                if key in used:
+                if key in used or self.live_fill_key(fill, legacy=True) in used:
                     continue
                 if fill.get('symbol') != symbol or fill.get('side') != want_side:
                     continue
@@ -4658,6 +4664,8 @@ class PaperEngine:
         self.wallet_status = await self.wallet_store.status()
         account = (self.wallet_status or {}).get('account') or {}
         self._live_account_cache = {'at': time.time(), 'data': account}
+        async with self._lock:
+            await self.reconcile_live_fills(force=True)
         positions = len(account.get('positions') or [])
         raw_orders = [od.get('openOrder') if isinstance(od, dict) and isinstance(od.get('openOrder'), dict) else od for od in (account.get('openOrders') or [])]
         orders = len(raw_orders)

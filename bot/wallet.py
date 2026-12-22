@@ -6,6 +6,7 @@ An agent approved on the master account can trade the master or any of its BULK 
 """
 import base64
 import json
+import math
 import os
 import secrets
 import time
@@ -48,26 +49,69 @@ def fill_timestamp_ns(value):
     return ts
 
 
+async def account_history(user, kind):
+    """Return complete pages or fail without publishing a partial total."""
+    payload = {'type': kind, 'user': user}
+    cursors = set()
+    rows = []
+    async with aiohttp.ClientSession() as session:
+        while True:
+            async with session.post(REST + '/account', json=payload, timeout=12) as response:
+                response.raise_for_status()
+                data = await response.json()
+            if isinstance(data, list):
+                return rows + data
+            if not isinstance(data, dict) or data.get('error') or not isinstance(data.get('data'), list):
+                raise ValueError(f'Invalid BULK {kind} history')
+            rows.extend(data['data'])
+            page = data.get('page') or {}
+            if not page.get('hasMore'):
+                return rows
+            cursor = page.get('nextCursor')
+            if not cursor or cursor in cursors or not data['data']:
+                raise ValueError(f'Incomplete BULK {kind} history')
+            cursors.add(cursor)
+            payload['cursor'] = cursor
+
+
+async def account_fill_history(user):
+    return await account_history(user, 'fills')
+
+
+def account_executions(rows, account, start_ns, end_ns=None):
+    seen = set()
+    for x in rows or []:
+        if not account or account not in (x.get('maker'), x.get('taker')):
+            continue
+        ts = fill_timestamp_ns(x.get('timestamp'))
+        if ts < start_ns or (end_ns is not None and ts >= end_ns):
+            continue
+        qty = abs(float(x.get('amount') or 0))
+        price = float(x.get('price') or 0)
+        fee = -float(x.get('fee') or 0)
+        if not math.isfinite(qty * price) or not math.isfinite(fee):
+            raise ValueError('Invalid BULK execution')
+        if qty * price <= 0:
+            continue
+        key = (ts, str(x.get('sequence')), x.get('symbol'), str(x.get('orderIdMaker')),
+               str(x.get('orderIdTaker')), qty, price)
+        if key in seen:
+            continue
+        seen.add(key)
+        yield {
+            't': ts // 1_000_000, 'timestampNs': ts, 'sequence': x.get('sequence'),
+            'symbol': x.get('symbol'), 'side': 'buy' if x.get('isBuy') else 'sell',
+            'qty': qty, 'price': price, 'notional': qty * price, 'fee': fee,
+            'maker': x.get('maker') == account,
+        }
+
+
 def summarize_fill_volume(rows, account, start_ns, end_ns):
     out = {'volumeUsd': 0.0, 'makerVolumeUsd': 0.0, 'takerVolumeUsd': 0.0, 'fills': 0}
-    for x in rows or []:
-        ts = fill_timestamp_ns(x.get('timestamp'))
-        if ts < start_ns or ts >= end_ns:
-            continue
-        try:
-            qty = abs(float(x.get('amount') or 0))
-            price = float(x.get('price') or 0)
-        except Exception:
-            continue
-        notional = qty * price
-        if notional <= 0:
-            continue
+    for fill in account_executions(rows, account, start_ns, end_ns):
         out['fills'] += 1
-        out['volumeUsd'] += notional
-        if x.get('maker') == account:
-            out['makerVolumeUsd'] += notional
-        elif x.get('taker') == account:
-            out['takerVolumeUsd'] += notional
+        out['volumeUsd'] += fill['notional']
+        out['makerVolumeUsd' if fill['maker'] else 'takerVolumeUsd'] += fill['notional']
     return out
 
 
@@ -236,12 +280,7 @@ class WalletStore:
             return {'error': str(e)}
 
     async def account_fills_for(self, user):
-        async with aiohttp.ClientSession() as s:
-            async with s.post(REST + '/account', json={'type': 'fills', 'user': user}, timeout=15) as r:
-                data = await r.json()
-        if isinstance(data, dict):
-            return data.get('data') or []
-        return data or []
+        return await account_fill_history(user)
 
     async def authorized(self):
         if not self.owner:
