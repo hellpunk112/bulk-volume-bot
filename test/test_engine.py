@@ -903,6 +903,11 @@ class EngineTests(unittest.TestCase):
         e.state['halted'] = True
         e.live_state().update({'processedFillKeys': list(range(600)), 'liveVolumeUsd': 999999,
                                'liveTrackingStartNs': midnight - 2, 'fillSyncStartNs': midnight})
+        complete = trader.account_fills.return_value
+        trader.account_fills.return_value = rows[:100]
+        asyncio.run(e.reconcile_live_fills(force=True))
+        self.assertEqual(e.live_state()['liveVolumeUsd'], 999999)
+        trader.account_fills.return_value = complete
         for _ in range(3):
             asyncio.run(e.reconcile_live_fills(force=True))
             lv = e.live_state()

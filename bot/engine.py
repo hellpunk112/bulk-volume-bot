@@ -1534,6 +1534,9 @@ class PaperEngine:
                 return
             fills = sorted(account_executions(rows, account, start_ns), key=lambda x: x['timestampNs'])
             previous_count = lv.get('liveFillCount', 0) if same_account else 0
+            if not lv.get('fillAccount'):
+                # Even inflated counters retain a lower bound from unique cached keys.
+                previous_count = len(set(lv.get('processedFillKeys') or []))
             if len(fills) < previous_count:
                 raise ValueError('BULK returned incomplete fill history')
         except Exception as exc:
