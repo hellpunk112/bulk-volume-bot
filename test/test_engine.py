@@ -441,10 +441,18 @@ class EngineTests(unittest.TestCase):
             {'symbol': 'SOL-USD', 'closeTime': t + 2, 'realizedPnl': 1, 'fees': -0.04, 'funding': -0.01},
         ])
         e.live_account = AsyncMock(return_value={'positions': []})
-        e.spread_pair_fill_fallback_rows = lambda rows, pairs: [{'netUsd': 0.53}]
+        e.live_spread_state()['closedPairs'] = [
+            {'long': 'SOL-USD', 'short': 'ETH-USD', 'pairId': 'scratch', 'closeTime': t // 1000000,
+             'netUsd': 0.5, 'holdMin': 1.0},
+        ]
+        e.spread_pair_fill_fallback_rows = lambda rows, pairs: [
+            {'netUsd': 0.53},
+            {'symbol': 'ETH-USD', 'side': 'short', 'netUsd': 0.0, 'feesUsd': 0, 'closeTimeNs': t},
+        ]
         asyncio.run(e.reconcile_live_fills(force=True))
         asyncio.run(e.reconcile_live_economics(force=True))
         self.assertAlmostEqual(e.live_state()['liveEconomicCostUsd'], -0.95)
+        self.assertAlmostEqual(e.live_spread_state()['closedPairs'][0]['actualNetUsd'], 0.95)
 
     def test_closed_position_groups_pair_legs_and_sum_actual_net(self):
         e = self.make()

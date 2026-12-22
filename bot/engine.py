@@ -1783,10 +1783,16 @@ class PaperEngine:
             and math.isclose(math.fsum(r['realizedPnlUsd'] for r in closed_rows), fill_cash, abs_tol=0.0001)
             and math.isclose(math.fsum(r['feesUsd'] for r in closed_rows), -lv['liveFeesUsd'], abs_tol=0.0001)
         )
-        fallback_rows = [] if fully_accounted else self.spread_pair_fill_fallback_rows(closed_rows, spread_closed)
+        fallback_rows = self.spread_pair_fill_fallback_rows(closed_rows, spread_closed)
+        if fully_accounted:
+            # A fee-free scratch leg contributes no cash but is still needed
+            # to pair its counterpart with the original spread close.
+            fallback_rows = [row for row in fallback_rows
+                             if abs(row['netUsd']) < 1e-10 and not row.get('feesUsd')]
         if fallback_rows:
             closed_rows.extend(fallback_rows)
-            closed_net += sum(float(x.get('netUsd') or 0) for x in fallback_rows)
+            if not fully_accounted:
+                closed_net += sum(float(x.get('netUsd') or 0) for x in fallback_rows)
         closed_rows = sorted(closed_rows, key=lambda x: int(x.get('closeTimeNs') or 0))
         lv['closedPositions'] = closed_rows[-40:]
         groups = self.build_closed_position_groups(closed_rows[-40:], spread_closed)
