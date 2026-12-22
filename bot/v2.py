@@ -93,6 +93,7 @@ def make_app(token, engine, online=True):
                                    'pairs', 'closedPairs', 'paused', 'halted', 'riskReason', 'fundingUsd')}
         data.update(fresh=sum(engine.fresh(s) for s in engine.selected), equity=engine.equity(), gross=engine.gross(), ws=engine.ws_connected,
                     status=engine.status, decisions=engine.decisions, error=engine.last_error,
+                    auditRejections=s.get('auditRejections', {}),
                     logs=s['logs'][-30:], ready=engine.scan_ready, symbols=engine.selected,
                     scan=engine.last_scan, checks=engine.configured_spread_pairs())
         return web.json_response(data)
@@ -133,5 +134,16 @@ def make_app(token, engine, online=True):
 
 if __name__ == '__main__':
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    web.run_app(make_app(os.environ['V2_TOKEN'], Balanced()),
+    if os.environ.get("V2_RESEARCH") == "1":
+        from .audit_paper import AuditPaper
+        if not os.environ.get('DATA_DIR') or DATA_DIR == Path('/data'):
+            raise ValueError('V2_RESEARCH requires a separate explicit DATA_DIR')
+        desk = AuditPaper()
+        if (DATA_DIR/'paper-state.json').exists() and not desk.state.get('auditResearch'):
+            raise ValueError('Research cannot reuse existing baseline/live state')
+        desk.state['auditResearch'] = True
+        desk.save(force=True)
+    else:
+        desk = Balanced()
+    web.run_app(make_app(os.environ['V2_TOKEN'], desk),
                 host=os.getenv('HOST', '0.0.0.0'), port=int(os.getenv('PORT', 8092)))

@@ -430,6 +430,23 @@ class PaperEngine:
                         except Exception:
                             pass
                     mk['meta']['closes1h'] = closes[-760:]
+                    if getattr(self, 'audit_candidate_scoring', False):
+                        # Closed hourly observations only, fail closed if timestamps absent.
+                        bars = {}
+                        for r in rows or []:
+                            try:
+                                raw_t = next(r[k] for k in ('t','openTime','timestamp','time') if k in r)
+                                ts = int(raw_t)
+                                if ts < 10**11:
+                                    ts *= 1000
+                                c = float(r['c'])
+                                if ts % 3600000 == 0 and ts + 3600000 <= now_ms() and math.isfinite(c) and c > 0:
+                                    bars[ts] = c
+                            except (StopIteration, ValueError, TypeError, KeyError, OverflowError):
+                                continue
+                        mk['meta']['auditHourlyBars'] = dict(sorted(bars.items())[-760:])
+                        mk['meta']['closes1h'] = list(mk['meta']['auditHourlyBars'].values())
+
                     atr = self.atr_pct(rows)
                     if atr:
                         mk['meta']['atrPct'] = atr
@@ -2374,6 +2391,7 @@ class PaperEngine:
             return None
 
         min_diff = float(self.config.get('liveSpreadMinScoreDiff', 0.55))
+        audit_scoring = getattr(self, 'audit_candidate_scoring', False) and ranked
         min_corr = float(self.config.get('liveSpreadMinCorrelation', 0.55))
         corr_weight = float(self.config.get('liveSpreadCorrelationWeight', 1.0))
         z_entry = self.live_spread_z_entry()
@@ -2418,7 +2436,11 @@ class PaperEngine:
             residual_beta_gap = abs(return_beta - 1.0)
             max_residual_beta_gap = 0.28 if high_idio else 0.45
             allowed_vol_ratio = min(max_vol_ratio, 1.8 if high_idio else 2.0)
-            if enough and (residual_beta_gap > max_residual_beta_gap or vol_ratio > allowed_vol_ratio):
+            beta_hedge_available = (audit_scoring and metrics.get('betaStable') and
+                                    0.15 <= return_beta <= 4.0 and
+                                    0.15 <= float(metrics.get('beta') or 0) <= 4.0 and
+                                    abs(return_beta - float(metrics['beta'])) / float(metrics['beta']) <= 0.35)
+            if enough and ((residual_beta_gap > max_residual_beta_gap and not beta_hedge_available) or vol_ratio > allowed_vol_ratio):
                 continue
             long_enough = bool(metrics.get('longEnoughData', True))
             beta_stable = bool(metrics.get('betaStable', True))
@@ -2505,7 +2527,9 @@ class PaperEngine:
                 mom_long, mom_short, diff = a, b, a_score - b_score
             else:
                 mom_long, mom_short, diff = b, a, b_score - a_score
-            if diff >= min_diff:
+            # Paper-only research: bounded relaxation of secondary score, never risk gates.
+            signal_floor = min_diff * (0.75 if audit_scoring else 1.0)
+            if diff >= signal_floor:
                 orient = 1.0 if mom_long == a else -1.0
                 z_oriented = z_raw * orient
                 beta_z_oriented = float(metrics.get('betaZscore') if metrics.get('betaZscore') is not None else z_raw) * orient
@@ -2570,7 +2594,7 @@ class PaperEngine:
                     hard_expansion_z = min((1.25 if high_idio else 1.70) if volume_mode else (1.20 if high_idio else 1.60), max(0.9, z_entry * 1.15))
                     pullback_or_early = z_oriented <= max_location_z
                     momentum_location_ok = continuation_confirmed and pullback_or_early and z_oriented <= hard_expansion_z
-                if not overextended_momentum and momentum_location_ok and edge >= min_diff * (0.55 if volume_mode else 0.70):
+                if not overextended_momentum and momentum_location_ok and edge >= signal_floor * (0.55 if volume_mode else 0.70):
                     consider(shared_quality(mom_long, mom_short, edge, 'momentum'))
 
             # Mean-reversion candidate: when the spread is statistically stretched,
