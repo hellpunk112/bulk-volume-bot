@@ -2762,8 +2762,8 @@ class PaperEngine:
         return target, {'factors': factors, 'sizeFactor': target / float(base_usd or target or 1)}
 
     @staticmethod
-    def live_fill_key(fill):
-        if fill.get('timestampNs') and fill.get('sequence') is not None:
+    def live_fill_key(fill, legacy=False):
+        if not legacy and fill.get('timestampNs') and fill.get('sequence') is not None:
             return f"{fill['timestampNs']}:{fill['sequence']}:{fill['symbol']}"
         return ':'.join(str(fill.get(k, '')) for k in ('t', 'symbol', 'side', 'qty', 'price', 'maker'))
 
@@ -2800,7 +2800,7 @@ class PaperEngine:
             candidates = []
             for fill in fills:
                 key = self.live_fill_key(fill)
-                if key in used:
+                if key in used or self.live_fill_key(fill, legacy=True) in used:
                     continue
                 if fill.get('symbol') != symbol or fill.get('side') != want_side:
                     continue
