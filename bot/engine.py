@@ -460,6 +460,23 @@ class PaperEngine:
                         price_action['ret15mPct'] = self.kline_return_pct(rows15, 1)
                     except Exception:
                         price_action['ret15mPct'] = 0.0
+                    if getattr(self, 'cost_first_research', False):
+                        try:
+                            raw = await api.klines(s, '5m', int((time.time() - 3 * 86400) * 1000))
+                            bars = {}
+                            for r in raw or []:
+                                try:
+                                    ts = int(next(r[k] for k in ('t','openTime','timestamp','time') if k in r))
+                                    if ts < 10**11:
+                                        ts *= 1000
+                                    c = float(r['c'])
+                                    if ts % 300000 == 0 and ts + 300000 <= now_ms() and math.isfinite(c) and c > 0:
+                                        bars[ts] = c
+                                except (StopIteration, ValueError, TypeError, KeyError, OverflowError):
+                                    continue
+                            mk['meta']['auditFastBars'] = dict(sorted(bars.items())[-720:])
+                        except Exception:
+                            pass
                     mk['meta']['priceAction'] = price_action
                 except Exception:
                     pass
@@ -501,6 +518,8 @@ class PaperEngine:
                         if not s:
                             continue
                         row = {'px': float(tr.get('px') or 0), 'sz': float(tr.get('sz') or 0), 'side': tr.get('side'), 'time': tr.get('time') or now_ms()}
+                        if getattr(self, 'cost_first_research', False) and not tr.get('time'):
+                            row['time'] = 0
                         if row['px'] > 0 and row['sz'] > 0:
                             self.market(s)['trades'].append(row)
                             self.check_maker_fill(s, row)

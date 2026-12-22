@@ -8,7 +8,7 @@ from .bulk import levels
 from .engine import now_ms
 
 
-def signed_evidence(a, b, mode, orientation, horizon=1, threshold=1.2, timestamps=None):
+def signed_evidence(a, b, mode, orientation, horizon=1, threshold=1.2, timestamps=None, interval_ms=3600000):
     """Walk-forward conditional returns per gross dollar; no overlapping outcomes.
 
     Estimate beta from observations strictly preceding each signal and freeze it
@@ -41,7 +41,7 @@ def signed_evidence(a, b, mode, orientation, horizon=1, threshold=1.2, timestamp
         drift = (current-(la[i-8]-beta*lb[i-8]))/sd
         match = (orientation*z <= -threshold if mode == 'mean-reversion'
                  else orientation*drift >= .8 and abs(z) < threshold)
-        if match and (timestamps is None or timestamps[i+horizon]-timestamps[i] == horizon*3600000):
+        if match and (timestamps is None or timestamps[i+horizon]-timestamps[i] == horizon*interval_ms):
             # Dollar PnL at fixed initial hedge weights, not volatility or log-price PnL.
             out.append(orientation*((a[i+horizon]/a[i]-1) -
                        beta*(b[i+horizon]/b[i]-1))/(1+beta))
@@ -78,6 +78,34 @@ class AuditPaper(Balanced):
         self.evidence_cache = {}
         self.rejection_counts = self.state.setdefault('auditRejections', {})
 
+    def estimate(self, row, definition, mode, orientation):
+        a, b = definition
+        bars = [(self.market(s).get('meta') or {}).get('auditHourlyBars') or {} for s in definition]
+        timestamps = sorted(bars[0])
+        if (not timestamps or timestamps != sorted(bars[1]) or
+                now_ms()-timestamps[-1] > 7200000):
+            return 'Unaligned or stale hourly bars'
+        closes = [[b[t] for t in timestamps] for b in bars]
+        cache_key = (a,b,mode,orientation,tuple(timestamps),tuple(closes[0]),tuple(closes[1]))
+        if cache_key not in self.evidence_cache:
+            if len(self.evidence_cache) >= 64:
+                self.evidence_cache.clear()
+            self.evidence_cache[cache_key] = signed_evidence(*closes,mode,orientation,
+                                                            threshold=self.live_spread_z_entry(),timestamps=timestamps)
+        samples = self.evidence_cache[cache_key]
+        if len(samples)<10:
+            return 'Insufficient signed evidence'
+        edge = statistics.mean(samples)-statistics.stdev(samples)/math.sqrt(len(samples))
+        if not math.isfinite(edge) or edge <= 0:
+            return 'Nonpositive conservative signed edge'
+        return edge, len(samples), 60
+
+    def price_plan(self, row, plan, cost):
+        return cost
+
+    def net_floor(self, cost):
+        return max(.02, .25*cost)
+
     def assess(self, row):
         long, short = row['long'], row['short']
         symbols = (long, short)
@@ -102,24 +130,10 @@ class AuditPaper(Balanced):
         if mode not in ('momentum','mean-reversion'):
             return 'Unknown regime'
         orientation = 1 if a == long else -1
-        bars = [(self.market(s).get('meta') or {}).get('auditHourlyBars') or {} for s in definition]
-        timestamps = sorted(bars[0])
-        if (not timestamps or timestamps != sorted(bars[1]) or
-                now_ms()-timestamps[-1] > 7200000):
-            return 'Unaligned or stale hourly bars'
-        closes = [[b[t] for t in timestamps] for b in bars]
-        cache_key = (a,b,mode,orientation,tuple(timestamps),tuple(closes[0]),tuple(closes[1]))
-        if cache_key not in self.evidence_cache:
-            if len(self.evidence_cache) >= 64:
-                self.evidence_cache.clear()
-            self.evidence_cache[cache_key] = signed_evidence(*closes,mode,orientation,
-                                                            threshold=self.live_spread_z_entry(),timestamps=timestamps)
-        samples = self.evidence_cache[cache_key]
-        if len(samples)<10:
-            return 'Insufficient signed evidence'
-        edge = statistics.mean(samples)-statistics.stdev(samples)/math.sqrt(len(samples))
-        if not math.isfinite(edge) or edge <= 0:
-            return 'Nonpositive conservative signed edge'
+        evidence = self.estimate(row, definition, mode, orientation)
+        if isinstance(evidence, str):
+            return evidence
+        edge, samples, horizon = evidence
         # Preferred leg size is not a minimum executable size. Preserve total cap.
         account = {'positions':[dict(symbol=l['symbol'],size=l['qty'],mark=self.mark(l['symbol']))
                                  for l in self.state['lots']]}
@@ -169,11 +183,13 @@ class AuditPaper(Balanced):
         if any(risk.get(k) for k in ('volSpike','level2','level3')):
             return 'Unstable market'
         executable_gross = sum(x['qty']*x['price'] for x in plan.values())
+        row["horizonMinutes"] = horizon
+        total_cost = self.price_plan(row, plan, total_cost)
         net = executable_gross*edge-total_cost
         row.update(target=executable_gross/2, plan=plan, edge=net, cost=total_cost,
-                   hedgeRatio=beta, samples=len(samples), signedReturn=edge,
+                   hedgeRatio=beta, samples=samples, signedReturn=edge,
                    auditScore=net/executable_gross)
-        if net < max(.02, .25*total_cost):
+        if net < self.net_floor(total_cost):
             return 'Edge below cost buffer'
         return None
 
@@ -198,9 +214,12 @@ class AuditPaper(Balanced):
                 candidates.append(row)
         if candidates:
             # Ranking only among strictly positive after-cost candidates.
-            selected = max(candidates,key=lambda r:(r['auditScore'],r['edge']))
+            selected = max(candidates,key=self.rank_key)
             self.decisions.append(dict(pair=key(selected),reason='Selected',edge=selected['edge']))
             return selected
+
+    def rank_key(self, r):
+        return r['auditScore'], r['edge']
 
     def enter(self, row):
         import uuid
@@ -208,7 +227,8 @@ class AuditPaper(Balanced):
             return
         pid = uuid.uuid4().hex[:12]
         pair = dict(id=pid,long=row['long'],short=row['short'],time=now_ms(),
-                    target=row['target'],fees=0,regime=row.get('regimeMode'),hedgeRatio=row['hedgeRatio'])
+                    target=row['target'],fees=0,regime=row.get('regimeMode'),hedgeRatio=row['hedgeRatio'],
+                    horizonMinutes=row['horizonMinutes'],edge=row['edge'])
         for symbol, leg in row['plan'].items():
             fill = self.apply_fill(symbol,leg['side'],leg['qty'],leg['price'],'balanced',False,pid)
             pair['fees'] += fill['fee']
@@ -222,6 +242,12 @@ class AuditPaper(Balanced):
             return book_price(self.market(symbol).get('book') or {},side,
                               sum(l['qty'] for l in lots),float(self.config['slippageBps']))
         return super().taker_price(symbol,side)
+
+    def profit_target(self, pair):
+        return pair['target']*.006
+
+    def hold_limit(self, pair):
+        return 3600000
 
     def exits(self, force=None):
         for pair in list(self.state['pairs']):
@@ -240,9 +266,9 @@ class AuditPaper(Balanced):
             if not reason:
                 if net <= -pair['target']*.005:
                     reason = 'Loss limit'
-                elif net >= pair['target']*.006:
+                elif net >= self.profit_target(pair):
                     reason = 'Take profit'
-                elif now_ms()-pair['time'] >= 3600000:
+                elif now_ms()-pair['time'] >= self.hold_limit(pair):
                     reason = 'Time limit'
             if reason:
                 self.close_lots(lambda l:l['pairId']==pair['id'],reason,'balanced')

@@ -96,6 +96,12 @@ def make_app(token, engine, online=True):
                     auditRejections=s.get('auditRejections', {}),
                     logs=s['logs'][-30:], ready=engine.scan_ready, symbols=engine.selected,
                     scan=engine.last_scan, checks=engine.configured_spread_pairs())
+        if getattr(engine, 'cost_first_research', False):
+            volume = s['volumeTotalUsd']
+            data.update(costFirstMetrics=s.get('costFirstMetrics', {}),
+                        makerShare=s['volumeMakerUsd']/volume if volume else None,
+                        realizedCostPer100k=-s['realizedNetUsd']*100000/volume if volume else None,
+                        equityCostPer100k=(s['startingEquityUsd']-engine.equity())*100000/volume if volume else None)
         return web.json_response(data)
 
     async def action(req):
@@ -134,14 +140,17 @@ def make_app(token, engine, online=True):
 
 if __name__ == '__main__':
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if os.environ.get("V2_RESEARCH") == "1":
+    if os.environ.get("V2_RESEARCH") in ("1", "cost-first"):
         from .audit_paper import AuditPaper
         if not os.environ.get('DATA_DIR') or DATA_DIR == Path('/data'):
             raise ValueError('V2_RESEARCH requires a separate explicit DATA_DIR')
-        desk = AuditPaper()
-        if (DATA_DIR/'paper-state.json').exists() and not desk.state.get('auditResearch'):
+        from .cost_first import CostFirstPaper
+        variant = os.environ["V2_RESEARCH"]
+        desk = CostFirstPaper() if variant == "cost-first" else AuditPaper()
+        if (DATA_DIR/'paper-state.json').exists() and (not desk.state.get('auditResearch') or desk.state.get('auditVariant', '1') != variant):
             raise ValueError('Research cannot reuse existing baseline/live state')
         desk.state['auditResearch'] = True
+        desk.state['auditVariant'] = variant
         desk.save(force=True)
     else:
         desk = Balanced()
