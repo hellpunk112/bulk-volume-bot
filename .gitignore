@@ -7,3 +7,4 @@ data/
 logs/
 node_modules/
 .venv/
+.v2.env

@@ -1,0 +1,7 @@
+services:
+  volume-v2:
+    networks: [proxy]
+networks:
+  proxy:
+    external: true
+    name: bulk-copytrader_default

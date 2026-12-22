@@ -384,6 +384,10 @@ def make_app():
     app.router.add_post('/api/spread/close', spread_close)
     app.router.add_get('/healthz', health)
     app.router.add_get('/', index)
+    if os.environ.get('PAPER_V2_DIR'):
+        from .paper_gateway import install
+        install(app, os.environ['PAPER_V2_DIR'],
+                os.environ.get('ADMIN_TOKEN') or os.environ.get('ADMIN_PASSWORD', ''))
     app.router.add_static('/', STATIC)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

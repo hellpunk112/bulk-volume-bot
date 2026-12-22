@@ -9,8 +9,10 @@ services:
     environment:
       DATA_DIR: /data
       PORT: 8091
+      PAPER_V2_DIR: /paper-v2
     volumes:
       - volumedata:/data
+      - paperdata:/paper-v2
     networks:
       - bulk-copytrader_default
     logging:
@@ -21,6 +23,7 @@ services:
 
 volumes:
   volumedata:
+  paperdata:
 
 networks:
   bulk-copytrader_default:
