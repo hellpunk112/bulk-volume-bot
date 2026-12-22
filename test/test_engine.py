@@ -1028,6 +1028,21 @@ class EngineTests(unittest.TestCase):
         self.assertAlmostEqual(econ['costUsd'], 0.0555)
         self.assertGreater(econ['netTargetUsd'], 0.02)
 
+    def test_volume_mode_negative_evidence_does_not_veto_entry_economics(self):
+        e = self.make()
+        choice = {
+            'long': 'BTC-USD', 'short': 'ETH-USD', 'first': 'BTC-USD',
+            'expectedEvidenceZ': -1.0, 'expectedEvidenceSamples': 16, 'spreadSd': 0.01,
+        }
+        e.config['liveSpreadMode'] = 'current'
+        strict = e.live_spread_expected_economics(choice, 100.0)
+        self.assertTrue(strict['evidenceBased'])
+        self.assertLess(strict['netTargetUsd'], 0.0)
+        e.config['liveSpreadMode'] = 'volume'
+        volume = e.live_spread_expected_economics(choice, 100.0)
+        self.assertFalse(volume['evidenceBased'])
+        self.assertGreater(volume['netTargetUsd'], 0.0)
+
     def test_live_spread_dynamic_target_respects_gross_exposure_cap(self):
         e = self.make()
         e.config['maxGrossUsd'] = 1500.0

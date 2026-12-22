@@ -2683,7 +2683,14 @@ class PaperEngine:
             # the stricter half-standard-error conservative bound used in quality mode.
             evidence_z = max(evidence_z, mean_evidence * 0.65)
         spread_sd = float(choice.get('spreadSd') or 0.0)
-        if spread_sd > 0 and evidence_samples > 0:
+        use_evidence = spread_sd > 0 and evidence_samples > 0
+        if self.spread_volume_mode() and evidence_z <= 0:
+            # Volume mode is explicitly volume-first. Negative or absent historical
+            # evidence already lowers candidate quality, but must not become a hard
+            # dollar-entry veto; otherwise the mode can scan for many hours without
+            # ever trading. Quality mode keeps the strict signed evidence gate.
+            use_evidence = False
+        if use_evidence:
             # Conditional forward outcomes are normalized in units of historical
             # spread standard deviation. Convert the conservative signed outcome
             # back into an approximate log-relative move. Equal-notional pair PnL
@@ -2692,8 +2699,9 @@ class PaperEngine:
             profit_target = target * expected_move
             evidence_based = True
         else:
-            # Fallback for legacy tests/custom objects without statistical evidence.
-            # Relative spread volatility applies once to each equal-notional leg pair.
+            # Fallback for volume mode and legacy tests/custom objects without
+            # statistical evidence. Relative spread volatility applies once to
+            # each equal-notional leg pair.
             profit_target = max(0.03, target * horizon_vol_bps / 10000.0)
             expected_move = profit_target / target if target > 0 else 0.0
             evidence_based = False
