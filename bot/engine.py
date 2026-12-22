@@ -1547,6 +1547,14 @@ class PaperEngine:
         maker = math.fsum(x['notional'] for x in fills if x['maker'])
         taker = math.fsum(x['notional'] for x in fills if not x['maker'])
         daily = math.fsum(x['notional'] for x in fills if day_key(x['t']) == today)
+        # A flat account's execution cash flow independently verifies whether
+        # position history already contains the economic result of every leg.
+        quantities = {}
+        for fill in fills:
+            sign = 1 if fill['side'] == 'buy' else -1
+            quantities.setdefault(fill['symbol'], []).append(sign * fill['qty'])
+        flat = bool(fills) and all(abs(math.fsum(q)) < 1e-10 for q in quantities.values())
+        cash = math.fsum(x['notional'] if x['side'] == 'sell' else -x['notional'] for x in fills)
         recent = [x for x in self.state.get('fills', []) if not x.get('live')]
         recent.extend({**x, 'strategy': 'live-mm', 'live': True, 'actual': True} for x in fills[-300:])
         self.state['fills'] = sorted(recent, key=lambda x: x['t'])[-300:]
@@ -1555,6 +1563,7 @@ class PaperEngine:
             'liveVolumeUsd': maker + taker, 'liveMakerVolumeUsd': maker, 'liveTakerVolumeUsd': taker,
             'liveDayKey': today, 'liveDayVolumeUsd': daily,
             'liveFeesUsd': math.fsum(x['fee'] for x in fills),
+            'flatFillCashUsd': cash if flat else None,
         })
         lv.pop('processedFillKeys', None)
         lv.pop('lastFillSyncError', None)
@@ -1737,6 +1746,8 @@ class PaperEngine:
         try:
             rows = await self.live_trader.account_positions_history()
             account = await self.live_account()
+            if not account or account.get('error'):
+                raise ValueError('Incomplete account snapshot')
         except Exception as e:
             lv['lastEconomicSyncError'] = str(e)[:180]
             return
@@ -1763,7 +1774,16 @@ class PaperEngine:
             })
         spread_state = self.live_state().get('spread') or {}
         spread_closed = spread_state.get('closedPairs') or []
-        fallback_rows = self.spread_pair_fill_fallback_rows(closed_rows, spread_closed)
+        # A missing close timestamp can occur when BULK groups multiple trades.
+        # Adding a synthetic leg would double count PnL already in those rows.
+        fill_cash = lv.get('flatFillCashUsd')
+        fully_accounted = (
+            fill_cash is not None and not account.get('positions')
+            and lv.get('fillAccount') == self.live_trader.account
+            and math.isclose(math.fsum(r['realizedPnlUsd'] for r in closed_rows), fill_cash, abs_tol=0.0001)
+            and math.isclose(math.fsum(r['feesUsd'] for r in closed_rows), -lv['liveFeesUsd'], abs_tol=0.0001)
+        )
+        fallback_rows = [] if fully_accounted else self.spread_pair_fill_fallback_rows(closed_rows, spread_closed)
         if fallback_rows:
             closed_rows.extend(fallback_rows)
             closed_net += sum(float(x.get('netUsd') or 0) for x in fallback_rows)

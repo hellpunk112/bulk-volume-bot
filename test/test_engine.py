@@ -427,6 +427,25 @@ class EngineTests(unittest.TestCase):
         self.assertAlmostEqual(lv['closedPositions'][-1]['netUsd'], 1.6)
 
 
+    def test_flat_fill_cash_prevents_duplicate_synthetic_profit(self):
+        from unittest.mock import AsyncMock
+        e, trader = self.make_live_spread_setup()
+        trader.account = 'acct'
+        t = time.time_ns()
+        e.live_state()['liveTrackingStartNs'] = t - 10
+        trader.account_fills = AsyncMock(return_value=[
+            {'timestamp': t, 'symbol': 'SOL-USD', 'maker': 'acct', 'isBuy': True, 'amount': 1, 'price': 100},
+            {'timestamp': t + 1, 'symbol': 'SOL-USD', 'taker': 'acct', 'amount': 1, 'price': 101, 'fee': -0.04},
+        ])
+        trader.account_positions_history = AsyncMock(return_value=[
+            {'symbol': 'SOL-USD', 'closeTime': t + 2, 'realizedPnl': 1, 'fees': -0.04, 'funding': -0.01},
+        ])
+        e.live_account = AsyncMock(return_value={'positions': []})
+        e.spread_pair_fill_fallback_rows = lambda rows, pairs: [{'netUsd': 0.53}]
+        asyncio.run(e.reconcile_live_fills(force=True))
+        asyncio.run(e.reconcile_live_economics(force=True))
+        self.assertAlmostEqual(e.live_state()['liveEconomicCostUsd'], -0.95)
+
     def test_closed_position_groups_pair_legs_and_sum_actual_net(self):
         e = self.make()
         rows = [

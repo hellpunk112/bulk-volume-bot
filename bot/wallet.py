@@ -49,9 +49,9 @@ def fill_timestamp_ns(value):
     return ts
 
 
-async def account_fill_history(user):
+async def account_history(user, kind):
     """Return complete pages or fail without publishing a partial total."""
-    payload = {'type': 'fills', 'user': user}
+    payload = {'type': kind, 'user': user}
     cursors = set()
     rows = []
     async with aiohttp.ClientSession() as session:
@@ -62,16 +62,20 @@ async def account_fill_history(user):
             if isinstance(data, list):
                 return rows + data
             if not isinstance(data, dict) or data.get('error') or not isinstance(data.get('data'), list):
-                raise ValueError('Invalid BULK fill history')
+                raise ValueError(f'Invalid BULK {kind} history')
             rows.extend(data['data'])
             page = data.get('page') or {}
             if not page.get('hasMore'):
                 return rows
             cursor = page.get('nextCursor')
             if not cursor or cursor in cursors or not data['data']:
-                raise ValueError('Incomplete BULK fill history')
+                raise ValueError(f'Incomplete BULK {kind} history')
             cursors.add(cursor)
             payload['cursor'] = cursor
+
+
+async def account_fill_history(user):
+    return await account_history(user, 'fills')
 
 
 def account_executions(rows, account, start_ns, end_ns=None):
