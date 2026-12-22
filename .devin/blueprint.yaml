@@ -1,0 +1,14 @@
+# https://docs.devin.ai/onboard-devin/environment-yaml
+# Commands run from the repo root.
+initialize: |
+  # No one-time system setup is required.
+maintenance: |
+  python3 -m venv .venv
+  .venv/bin/pip install -r requirements-dev.txt
+knowledge:
+  - name: test
+    contents: |
+      .venv/bin/pytest -q
+  - name: production-deploy
+    contents: |
+      rsync source without .env/data/runtime-data, then run: cd /opt/bulk-volume-bot && docker compose up -d --build bot
