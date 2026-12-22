@@ -3467,16 +3467,32 @@ class PaperEngine:
             self.execution_error('Live spread rescue close failed: ' + str(e))
             return False
 
-    def live_spread_aggressive_close_price(self, symbol, buy_close):
+    def live_spread_aggressive_close_price(self, symbol, buy_close, qty):
         bid, ask = self.best(symbol)
         mark = self.mark(symbol)
         if not mark or not bid or not ask or bid[0] >= ask[0]:
             return None
         cap_bps = max(1.0, float(self.config.get('liveSpreadConcurrentCloseSlippageBps', 8.0) or 8.0))
         cap = cap_bps / 10000.0
-        if buy_close:
-            return min(ask[0] * 1.0001, mark * (1 + cap))
-        return max(bid[0] * 0.9999, mark * (1 - cap))
+        ceiling = mark * (1 + cap)
+        floor = mark * (1 - cap)
+        bids, asks = levels(self.market(symbol)['book'])
+        available = 0.0
+        tick = float((self.market(symbol).get('meta') or {}).get('tickSize') or 0)
+        for price, size in (asks if buy_close else bids):
+            available += size
+            if available < qty:
+                continue
+            if buy_close:
+                limit = min(price * 1.0001, ceiling)
+                if tick:
+                    limit = min(math.ceil(limit / tick), math.floor(ceiling / tick)) * tick
+                return limit if limit >= price else None
+            limit = max(price * 0.9999, floor)
+            if tick:
+                limit = max(math.floor(limit / tick), math.ceil(floor / tick)) * tick
+            return limit if limit <= price else None
+        return None
 
     async def live_spread_begin_close(self, st, pair, account, open_orders, reason):
         if pair.get('phase') == 'closing':
@@ -3499,16 +3515,11 @@ class PaperEngine:
                 continue
             buy = qty < 0
             concurrent_close = bool(self.live_spread_profit_close_reason(reason) and self.config.get('liveSpreadConcurrentCloseEnabled', True))
-            price = self.live_spread_aggressive_close_price(symbol, buy) if concurrent_close else self.dynamic_passive_price(symbol, 1 if buy else -1, reducing=True)
+            price = self.live_spread_aggressive_close_price(symbol, buy, q) if concurrent_close else self.dynamic_passive_price(symbol, 1 if buy else -1, reducing=True)
             if price:
                 tick = float(meta.get('tickSize') or 0)
-                if tick > 0:
-                    if concurrent_close:
-                        # Aggressive closes must not lose their crossing edge to tick
-                        # rounding: buy limits round up, sell limits round down.
-                        price = math.ceil(price / tick) * tick if buy else math.floor(price / tick) * tick
-                    else:
-                        price = math.floor(price / tick) * tick if buy else math.ceil(price / tick) * tick
+                if tick > 0 and not concurrent_close:
+                    price = math.floor(price / tick) * tick if buy else math.ceil(price / tick) * tick
                 close_qty[role] = q
                 close_prices[role] = price
                 close_sides[role] = buy

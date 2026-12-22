@@ -918,6 +918,11 @@ class EngineTests(unittest.TestCase):
         e.live_account = acct
         st = e.live_spread_state()
         st.update({'phase':'open','long':'ETH-USD','short':'BTC-USD','openedAt':int((_time.time()-60)*1000),'targetUsd':25.0,'estCostsUsd':0.0,'rescueTs':{}})
+        # Only one leg is executable within the cap. Wait for both books.
+        e.market('ETH-USD')['book'] = book('ETH-USD', 99.999, 100.001)
+        asyncio.run(e.evaluate_live_mm())
+        self.assertEqual(fake.limits, [])
+        e.market('BTC-USD')['book'] = book('BTC-USD', 99.999, 100.001)
         asyncio.run(e.evaluate_live_mm())
         self.assertEqual(e.live_spread_state()['phase'], 'closing')
         self.assertEqual(len(fake.limits), 2)
@@ -1385,6 +1390,8 @@ class EngineTests(unittest.TestCase):
     def test_invalidation_breakeven_exit_uses_positive_recovery(self):
         import time as _time
         e, fake = self.make_live_spread_setup()
+        for symbol in e.selected:
+            e.market(symbol)["book"] = book(symbol, 99.999, 100.001)
         account = {'positions': [
             {'symbol':'ETH-USD','size':0.25,'entry':99.0,'mark':100.0},
             {'symbol':'BTC-USD','size':-0.25,'entry':101.0,'mark':100.0},
