@@ -1251,6 +1251,8 @@ class EngineTests(unittest.TestCase):
         e.config['liveSpreadConcurrentCloseEnabled'] = False
         required = e.live_spread_required_profit_close_net(pair, legs)
         self.assertAlmostEqual(required, 0.15 + 700.0 * (3.5 + 3.0) / 10000.0)
+        e.config['makerFeeBps'] = 1.0
+        self.assertAlmostEqual(e.live_spread_required_profit_close_net(pair, legs), required + 0.14)
 
     def test_leverage_restore_is_delayed_but_reduction_is_immediate(self):
         import types

@@ -3347,6 +3347,7 @@ class PaperEngine:
         base = self.live_spread_exit_buffer_usd()
         worst_leg = 0.0
         concurrent_cost = 0.0
+        passive_cost = 0.0
         concurrent = bool(self.config.get('liveSpreadConcurrentCloseEnabled', True))
         concurrent_bps = max(0.5, float(self.config.get('liveSpreadConcurrentCloseRiskBps', 2.0) or 2.0))
         for leg in (legs or {}).values():
@@ -3359,8 +3360,9 @@ class PaperEngine:
                 adverse_bps = max(1.0, float(self.config.get('liveSpreadCloseRiskBps', 3.0) or 3.0))
                 adverse = notional * adverse_bps / 10000.0
                 worst_leg = max(worst_leg, fee + adverse)
+                passive_cost += notional * max(0.0, float(self.config.get('makerFeeBps', 0))) / 10000.0
                 concurrent_cost += notional * (self.taker_fee_bps(symbol) + concurrent_bps) / 10000.0
-        return base + (concurrent_cost if concurrent else worst_leg)
+        return base + (concurrent_cost if concurrent else worst_leg + passive_cost)
 
     @staticmethod
     def live_spread_projected_close_net(pair, legs, close_prices):
