@@ -1,0 +1,9 @@
+[Unit]
+Description=Bulk Volume Bot GitHub auto-deploy
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bulk-volume-bot-autodeploy
+TimeoutStartSec=900
