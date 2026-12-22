@@ -1744,7 +1744,7 @@ class PaperEngine:
             return
         lv['economicSyncAt'] = now
         try:
-            rows = await self.live_trader.account_positions_history()
+            rows = await asyncio.wait_for(self.live_trader.account_positions_history(), timeout=12)
             account = await self.live_account()
             if not account or account.get('error'):
                 raise ValueError('Incomplete account snapshot')
