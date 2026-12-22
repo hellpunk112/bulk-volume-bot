@@ -5,6 +5,7 @@ import random
 import time
 import uuid
 from collections import deque
+from decimal import Decimal
 from datetime import datetime, timezone
 
 from .bulk import apply_l2_delta, levels, microprice, mid
@@ -3473,11 +3474,12 @@ class PaperEngine:
         ceiling = mark * (1 + cap)
         floor = mark * (1 - cap)
         bids, asks = levels(self.market(symbol)['book'])
-        available = 0.0
+        available = Decimal(0)
+        required = Decimal(str(qty))
         tick = float((self.market(symbol).get('meta') or {}).get('tickSize') or 0)
         for price, size in (asks if buy_close else bids):
-            available += size
-            if available < qty:
+            available += Decimal(str(size))
+            if available < required:
                 continue
             if buy_close:
                 limit = min(price * 1.0001, ceiling)

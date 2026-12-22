@@ -906,6 +906,14 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(e.state['fills'][-1]['strategy'], 'live-mm')
         self.assertTrue(e.state['fills'][-1]['live'])
 
+    def test_profit_close_depth_exactly_covers_leg(self):
+        e, _ = self.make_live_spread_setup()
+        bids, asks = e.market('BTC-USD')['book']['levels']
+        bids[:] = [{'px': 99.99, 'sz': 0.1}, {'px': 99.98, 'sz': 0.7}]
+        asks[:] = [{'px': 100.01, 'sz': 1.0}]
+        self.assertIsNotNone(e.live_spread_aggressive_close_price('BTC-USD', False, 0.8))
+        self.assertIsNone(e.live_spread_aggressive_close_price('BTC-USD', False, 0.801))
+
     def test_live_spread_takes_configured_two_dollar_profit_before_minimum_hold(self):
         import time as _time
         e, fake = self.make_live_spread_setup()
