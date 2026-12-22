@@ -320,8 +320,22 @@ class EngineTests(unittest.TestCase):
         e.live_trader = fake
         return e, fake
 
+    @staticmethod
+    def stable_spreads(e):
+        e.scan_ready = True
+        e.config['liveCryptoPairs'] = ['BTC-USD/ETH-USD', 'SOL-USD/HYPE-USD']
+        e.pair_correlation = lambda a, b: 0.9
+        e.pair_spread_metrics = lambda a, b: {
+            'zscore': 1.8, 'driftZ': -0.2, 'meanReversion': 0.30, 'volRatio': 1.2,
+            'spreadVolBps': 40.0, 'enoughData': True, 'longEnoughData': True,
+            'betaStable': True, 'spreadSd': 0.03, 'conditionalReversionSamples': 20,
+            'conditionalReversionMeanZ': 0.6, 'conditionalReversionConservativeZ': 0.5,
+            'conditionalReversionWinRate': 0.7, 'shortReversionReturn': 0.015,
+        }
+
     def test_live_spread_places_passive_first_leg_then_market_hedge(self):
         e, fake = self.make_live_spread_setup()
+        self.stable_spreads(e)
         e.direction_signal = lambda symbol: {'side': -1 if symbol == 'BTC-USD' else 1, 'score': -2.0 if symbol == 'BTC-USD' else 2.0, 'imbalance': 0.0, 'momentumBps': 0.0, 'fundingBias': 0.0}
         e.config['liveMaxOrderUsd'] = 30.0
         e.market('BTC-USD')['meta']['atrPct'] = 2.0
@@ -463,6 +477,8 @@ class EngineTests(unittest.TestCase):
             return account
         e.live_account = acct
         e.config['liveSpreadTakeProfitUsd'] = 0.01
+        for symbol in e.selected:
+            e.market(symbol)['book'] = book(symbol, 99.999, 100.001)
         e.config['liveSpreadExitBufferUsd'] = 0.01
         st = e.live_spread_state()
         st.update({'phase':'open','long':'ETH-USD','short':'BTC-USD','openedAt':int((_time.time()-5*60)*1000),'targetUsd':25.0,'estCostsUsd':0.0,'rescueTs':{}})
@@ -502,6 +518,8 @@ class EngineTests(unittest.TestCase):
             return account
         e.live_account = acct
         e.config['liveSpreadTakeProfitUsd'] = 2.0
+        for symbol in e.selected:
+            e.market(symbol)['book'] = book(symbol, 99.999, 100.001)
         e.config['liveSpreadExitBufferUsd'] = 0.01
         e.config['maxVolatilityBps'] = 20.0
         now = _time.time()
@@ -690,7 +708,7 @@ class EngineTests(unittest.TestCase):
     def test_live_spread_dynamic_loss_and_liquidity_filter(self):
         e, fake = self.make_live_spread_setup()
         pair = {'correlation': 0.85, 'targetUsd': 25.0}
-        self.assertGreater(e.live_spread_dynamic_max_loss(pair, {'volSpike': True}, 5.0), 5.0)
+        self.assertLessEqual(e.live_spread_dynamic_max_loss(pair, {'volSpike': True}, 5.0), 5.0)
         self.assertLess(e.live_spread_dynamic_max_loss(pair, {'thinBooks': True}, 5.0), 5.0)
         choice = {'long': 'ETH-USD', 'short': 'BTC-USD'}
         self.assertIsNone(e.live_spread_entry_liquidity_reason(choice, 25.0))
@@ -732,8 +750,37 @@ class EngineTests(unittest.TestCase):
         for sym in ('BTC-USD','ETH-USD','SOL-USD','MON-USD','HYPE-USD'):
             self.assertEqual(asset_class(sym), 'crypto')
 
+    def test_spread_skips_repeat_losses_and_respects_halt(self):
+        e, fake = self.make_live_spread_setup()
+        self.stable_spreads(e)
+        e.config['liveSpreadMode'] = 'volume'
+        for symbol in ('SOL-USD', 'HYPE-USD'):
+            e.selected.append(symbol)
+            e.update_ticker(symbol, {'symbol': symbol, 'markPrice': 100, 'quoteVolume': 1000000})
+            e.market(symbol)['book'] = book(symbol)
+        e.direction_signal = lambda symbol: {'score': 0}
+        self.assertEqual(e.live_spread_choice(ranked=True)[0]['short'], 'BTC-USD')
+        st = e.live_spread_state()
+        st['closedPairs'] = [
+            {'long': 'BTC-USD', 'short': 'ETH-USD', 'netUsd': -3, 'actualSynced': True,
+             'closeTime': int(time.time() * 1000) - offset}
+            for offset in (2000, 1000)
+        ]
+
+        async def account(force=False):
+            return {'positions': [], 'openOrders': []}
+
+        e.live_account = account
+        e.state['halted'] = True
+        asyncio.run(e.evaluate_live_mm())
+        self.assertEqual(fake.limits, [])
+        e.state['halted'] = False
+        asyncio.run(e.evaluate_live_mm())
+        self.assertEqual([x['symbol'] for x in fake.limits], ['SOL-USD'])
+
     def test_live_spread_can_open_multiple_pairs_on_distinct_symbols(self):
         e, fake = self.make_live_spread_setup()
+        self.stable_spreads(e)
         for sym in ('SOL-USD','HYPE-USD'):
             e.update_ticker(sym, {'symbol':sym,'markPrice':100.0,'lastPrice':100.0,'fundingRate':0,'quoteVolume':1000000})
             e.market(sym)['book'] = book(sym)
@@ -907,8 +954,8 @@ class EngineTests(unittest.TestCase):
 
     def test_hybrid_mean_reversion_can_reverse_direction_when_momentum_is_weak(self):
         e, fake = self.make_live_spread_setup()
+        self.stable_spreads(e)
         e.direction_signal = lambda symbol: {'side': 0, 'score': 0.4 if symbol == 'BTC-USD' else 0.0, 'imbalance': 0.0, 'momentumBps': 0.0, 'fundingBias': 0.0}
-        e.pair_spread_metrics = lambda a, b: {'zscore': 1.8, 'driftZ': -0.2, 'meanReversion': 0.30, 'volRatio': 1.2, 'spreadVolBps': 40.0, 'enoughData': True, 'stability': 0.2}
         choice = e.live_spread_choice()
         self.assertIsNotNone(choice)
         self.assertEqual(choice['regimeMode'], 'mean-reversion')
@@ -917,8 +964,10 @@ class EngineTests(unittest.TestCase):
 
     def test_hybrid_strong_aligned_momentum_stays_momentum(self):
         e, fake = self.make_live_spread_setup()
+        self.stable_spreads(e)
         e.direction_signal = lambda symbol: {'side': 0, 'score': 2.0 if symbol == 'BTC-USD' else 0.0, 'imbalance': 0.0, 'momentumBps': 0.0, 'fundingBias': 0.0}
-        e.pair_spread_metrics = lambda a, b: {'zscore': 1.8, 'driftZ': 1.0, 'meanReversion': 0.30, 'volRatio': 1.2, 'spreadVolBps': 40.0, 'enoughData': True, 'stability': 0.2}
+        metrics = e.pair_spread_metrics(None, None)
+        e.pair_spread_metrics = lambda a, b: dict(metrics, zscore=0.3, driftZ=1.0)
         choice = e.live_spread_choice()
         self.assertIsNotNone(choice)
         self.assertEqual(choice['regimeMode'], 'momentum')
@@ -1025,10 +1074,12 @@ class EngineTests(unittest.TestCase):
     def test_live_spread_economics_cover_taker_cost(self):
         e = self.make()
         econ = e.live_spread_expected_economics({'long': 'BTC-USD', 'short': 'ETH-USD'}, 100.0)
-        self.assertAlmostEqual(econ['costUsd'], 0.0555)
-        self.assertGreater(econ['netTargetUsd'], 0.02)
+        self.assertAlmostEqual(econ['entryCostUsd'], 0.055)
+        self.assertAlmostEqual(econ['exitCostUsd'], 0.11)
+        self.assertAlmostEqual(econ['fundingCreditUsd'], -0.004)
+        self.assertAlmostEqual(econ['costUsd'], 0.169)
 
-    def test_volume_mode_negative_evidence_does_not_veto_entry_economics(self):
+    def test_volume_mode_requires_both_horizons_to_cover_costs(self):
         e = self.make()
         choice = {
             'long': 'BTC-USD', 'short': 'ETH-USD', 'first': 'BTC-USD',
@@ -1040,8 +1091,16 @@ class EngineTests(unittest.TestCase):
         self.assertLess(strict['netTargetUsd'], 0.0)
         e.config['liveSpreadMode'] = 'volume'
         volume = e.live_spread_expected_economics(choice, 100.0)
-        self.assertFalse(volume['evidenceBased'])
-        self.assertGreater(volume['netTargetUsd'], 0.0)
+        self.assertTrue(volume['evidenceBased'])
+        self.assertLess(volume['netTargetUsd'], 0.0)
+        choice['shortExpectedReturn'] = 0.005
+        short = e.live_spread_expected_economics(choice, 100.0)
+        self.assertTrue(short['shortHoldEvidence'])
+        self.assertLess(short['netTargetUsd'], 0.0)
+        choice.update(expectedEvidenceZ=1.0, shortExpectedReturn=0.001)
+        self.assertLess(e.live_spread_expected_economics(choice, 100)['netTargetUsd'], 0)
+        choice['shortExpectedReturn'] = 0.005
+        self.assertGreater(e.live_spread_expected_economics(choice, 100)['netTargetUsd'], 0)
 
     def test_live_spread_dynamic_target_respects_gross_exposure_cap(self):
         e = self.make()
@@ -1097,6 +1156,7 @@ class EngineTests(unittest.TestCase):
 
     def test_spread_preentry_risk_gate_blocks_immediate_derisk_conditions(self):
         e, fake = self.make_live_spread_setup()
+        self.stable_spreads(e)
         e.direction_signal = lambda symbol: {'side': -1 if symbol == 'BTC-USD' else 1, 'score': -2.0 if symbol == 'BTC-USD' else 2.0, 'imbalance': 0.0, 'momentumBps': 0.0, 'fundingBias': 0.0}
         e.market('ETH-USD')['meta']['priceAction'] = {'ret15mPct': 0.0, 'ret1hPct': 1.2, 'ret4hPct': 1.5}
         e.market('BTC-USD')['meta']['priceAction'] = {'ret15mPct': 0.5, 'ret1hPct': 0.0, 'ret4hPct': 0.0}
@@ -1181,6 +1241,9 @@ class EngineTests(unittest.TestCase):
             'long': {'symbol': 'ETH-USD', 'qty': 7.0, 'mark': 100.0},
             'short': {'symbol': 'BTC-USD', 'qty': -7.0, 'mark': 100.0},
         }
+        concurrent = e.live_spread_required_profit_close_net(pair, legs)
+        self.assertAlmostEqual(concurrent, 0.15 + 1400 * (3.5 + 2.0) / 10000)
+        e.config['liveSpreadConcurrentCloseEnabled'] = False
         required = e.live_spread_required_profit_close_net(pair, legs)
         self.assertAlmostEqual(required, 0.15 + 700.0 * (3.5 + 3.0) / 10000.0)
 

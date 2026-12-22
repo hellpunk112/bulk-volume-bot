@@ -752,6 +752,10 @@ class PaperEngine:
         z_window = 72 if n >= 120 else max(36, n // 2)
         rev_events = []
         cont_events = []
+        short_reversions = []
+        short_continuations = []
+        hold_hours = max(1, int(float(self.config['liveSpreadMaxHoldHours'])))
+        short_horizon = min(horizon, hold_hours, 2 if self.spread_volume_mode() else 4)
         if n >= z_window + horizon + 10:
             i = z_window
             while i < n - horizon:
@@ -764,14 +768,19 @@ class PaperEngine:
                 z_hist = (spread_full[i] - hmean) / hsd
                 prior_trend = (spread_full[i] - spread_full[max(0, i - 8)]) / hsd
                 forward = (spread_full[i + horizon] - spread_full[i]) / hsd
+                # Equal-dollar return over a shorter hold, using the same
+                # non-overlapping episodes as the long-horizon estimate.
+                short_return = ca[i + short_horizon] / ca[i] - cb[i + short_horizon] / cb[i]
                 if abs(z_hist) >= z_entry:
                     sign = 1.0 if z_hist > 0 else -1.0
                     rev_events.append(-sign * forward)
+                    short_reversions.append(-sign * short_return)
                     i += horizon
                     continue
                 if abs(prior_trend) >= 0.8 and abs(z_hist) < z_entry:
                     sign = 1.0 if prior_trend > 0 else -1.0
                     cont_events.append(sign * forward)
+                    short_continuations.append(sign * short_return)
                     i += horizon
                     continue
                 i += 1
@@ -790,6 +799,8 @@ class PaperEngine:
             'conditionalReversionWinRate': rev_win, 'conditionalReversionConservativeZ': rev_conservative,
             'conditionalContinuationSamples': cont_n, 'conditionalContinuationMeanZ': cont_mean,
             'conditionalContinuationWinRate': cont_win, 'conditionalContinuationConservativeZ': cont_conservative,
+            'shortReversionReturn': episode_stats(short_reversions)[3],
+            'shortContinuationReturn': episode_stats(short_continuations)[3],
             'enoughData': True, 'longEnoughData': n >= 240, 'stability': stability, 'samples': n,
         }
 
@@ -1822,7 +1833,7 @@ class PaperEngine:
         lv['liveEconomicCostUsd'] = -net
         self.mark_dirty()
 
-    def dynamic_passive_price(self, symbol, side, reducing=False):
+    def dynamic_passive_price(self, symbol, side, reducing=False, volume_entry=False):
         bid, ask = self.best(symbol)
         mark = self.mark(symbol)
         if not bid or not ask:
@@ -1831,7 +1842,7 @@ class PaperEngine:
         tick = float(meta.get('tickSize') or 0) or max(mark or bid[0], 1) * 0.000001
         spread = max(0.0, ask[0] - bid[0])
         if spread <= tick * 2:
-            if self.config.get('cheapMode', True) and not reducing:
+            if self.config.get('cheapMode', True) and not reducing and not volume_entry:
                 return (bid[0] - tick) if side > 0 else (ask[0] + tick)
             return bid[0] if side > 0 else ask[0]
         sig = self.direction_signal(symbol)
@@ -1846,7 +1857,7 @@ class PaperEngine:
             # More conviction = deeper inside the spread; high volatility makes the quote more patient.
             aligned = score if side > 0 else -score
             frac = max(0.05, min(0.42, 0.16 + aligned * 0.20))
-            if self.config.get('cheapMode', True):
+            if self.config.get('cheapMode', True) and not volume_entry:
                 frac *= 0.55
         frac /= (1 + self.short_volatility_bps(symbol) / 120)
         improvement = spread * frac
@@ -1854,8 +1865,8 @@ class PaperEngine:
             return min(ask[0] - tick, bid[0] + improvement)
         return max(bid[0] + tick, ask[0] - improvement)
 
-    def live_price_qty(self, symbol, side, usd, reducing=False):
-        price = self.dynamic_passive_price(symbol, side, reducing)
+    def live_price_qty(self, symbol, side, usd, reducing=False, volume_entry=False):
+        price = self.dynamic_passive_price(symbol, side, reducing, volume_entry)
         if not price:
             return None, None
         meta = self.market(symbol).get('meta') or {}
@@ -2495,6 +2506,7 @@ class PaperEngine:
                     'expectedEvidenceZ': metrics.get('conditionalReversionConservativeZ') if mode == 'mean-reversion' else metrics.get('conditionalContinuationConservativeZ'),
                     'expectedEvidenceSamples': metrics.get('conditionalReversionSamples') if mode == 'mean-reversion' else metrics.get('conditionalContinuationSamples'),
                     'expectedEvidenceWinRate': metrics.get('conditionalReversionWinRate') if mode == 'mean-reversion' else metrics.get('conditionalContinuationWinRate'),
+                    'shortExpectedReturn': metrics.get('shortReversionReturn' if mode == 'mean-reversion' else 'shortContinuationReturn'),
                     'feedbackAdjustment': feedback, 'feedbackDetail': feedback_detail,
                     'enoughSpreadData': enough,
                 }
@@ -2640,10 +2652,11 @@ class PaperEngine:
         for symbol in (choice.get('long'), choice.get('short')):
             bid, ask = self.best(symbol)
             mark = self.mark(symbol)
-            if bid and ask and mark:
-                spread_bps = max(0.0, ask[0] - bid[0]) / mark * 10000.0
-                if max_spread > 0 and spread_bps > max_spread:
-                    return f'{symbol} order-book spread {spread_bps:.1f}bps above {max_spread:.1f}bps'
+            if not bid or not ask or not mark or bid[0] >= ask[0]:
+                return f'{symbol} missing or crossed book'
+            spread_bps = (ask[0] - bid[0]) / mark * 10000.0
+            if max_spread > 0 and spread_bps > max_spread:
+                return f'{symbol} order-book spread {spread_bps:.1f}bps above {max_spread:.1f}bps'
             depth = self.live_book_depth_usd(symbol)
             if target > 0 and depth < target * depth_mult:
                 return f'{symbol} visible depth ${depth:.0f} below {depth_mult:.1f}x leg size'
@@ -2658,64 +2671,62 @@ class PaperEngine:
     def live_spread_expected_economics(self, choice, target_usd):
         """Conservative pre-trade cost model for the paired structure.
 
-        The passive first entry and both passive exits are maker volume; the hedge
-        is the only intentional taker leg. Funding is not credited in pre-trade
-        economics because there is no minimum hold time and carry is uncertain.
+        Reserve both taker fees and slippage for concurrent exits. Keep entry
+        costs separate so the executable exit check charges these only once.
         """
         target = float(target_usd or 0)
-        maker_notional = target * 3.0
+        concurrent = self.config.get('liveSpreadConcurrentCloseEnabled', True)
+        maker_bps = float(self.config.get('makerFeeBps', 0))
+        slippage = float(self.config.get('slippageBps', 0))
         first = choice.get('first') or choice.get('short')
         hedge = choice.get('long') if first == choice.get('short') else choice.get('short')
         taker_bps = self.taker_fee_bps(hedge)
-        taker_cost = target * (taker_bps + float(self.config.get('slippageBps', 0))) / 10000.0
-        maker_cost = maker_notional * float(self.config.get('makerFeeBps', 0)) / 10000.0
+        taker_cost = target * (taker_bps + slippage) / 10000.0
+        maker_cost = target * maker_bps / 10000.0
+        entry_cost = taker_cost + maker_cost
+        exit_bps = 2 * maker_bps
+        if concurrent:
+            exit_bps = self.taker_fee_bps(first) + self.taker_fee_bps(hedge) + 2 * slippage
+        exit_cost = target * exit_bps / 10000.0
         carry_apr = self.funding_ann(choice.get('short')) - self.funding_ann(choice.get('long'))
-        funding_credit = 0.0
-        exit_cost = taker_cost + maker_cost
-        cost = exit_cost - funding_credit
-        # The exit rule is a configurable net take-profit, so a fixed percentage
-        # target would be the wrong entry economics benchmark. Instead compare the all-in cost
-        # with the pair's observed relative-spread volatility on combined gross notional.
-        # If normal spread movement cannot plausibly cover fees plus slippage, the trade is
-        # economically unfavorable even before direction risk. Because positive-only exits
-        # can hold a hedged pair for hours, use an eight-hour volatility horizon rather
-        # than requiring the cost to be covered inside a single one-hour candle.
+        hold_hours = float(self.config.get('liveSpreadMaxHoldHours', 4))
+        funding_credit = min(0.0, carry_apr) * target * hold_hours / (8760 * 100)
+        cost = entry_cost + exit_cost - funding_credit
         spread_vol_bps = self.pair_spread_vol_bps(choice.get('long'), choice.get('short'))
         horizon_vol_bps = spread_vol_bps * math.sqrt(8.0)
         evidence_z = float(choice.get('expectedEvidenceZ') or 0.0)
         evidence_samples = int(choice.get('expectedEvidenceSamples') or 0)
-        if self.spread_volume_mode() and evidence_z > 0:
+        if self.spread_volume_mode():
             regime = str(choice.get('regimeMode') or '')
             mean_key = 'conditionalReversionMeanZ' if regime == 'mean-reversion' else 'conditionalContinuationMeanZ'
             mean_evidence = float(choice.get(mean_key) or 0.0)
             # Volume mode still discounts the raw mean by 35%, but does not apply
             # the stricter half-standard-error conservative bound used in quality mode.
-            evidence_z = max(evidence_z, mean_evidence * 0.65)
+            if mean_evidence > 0:
+                evidence_z = max(evidence_z, mean_evidence * 0.65)
         spread_sd = float(choice.get('spreadSd') or 0.0)
         use_evidence = spread_sd > 0 and evidence_samples > 0
-        if self.spread_volume_mode() and evidence_z <= 0:
-            # Volume mode is explicitly volume-first. Negative or absent historical
-            # evidence already lowers candidate quality, but must not become a hard
-            # dollar-entry veto; otherwise the mode can scan for many hours without
-            # ever trading. Quality mode keeps the strict signed evidence gate.
-            use_evidence = False
+        short_edge = choice.get('shortExpectedReturn')
         if use_evidence:
             # Conditional forward outcomes are normalized in units of historical
             # spread standard deviation. Convert the conservative signed outcome
             # back into an approximate log-relative move. Equal-notional pair PnL
             # is leg-notional times relative spread move, not twice that amount.
             expected_move = evidence_z * spread_sd
+            # A beta residual can revert while the actual equal-dollar trade
+            # loses. Require the shorter equal-dollar estimate to cover costs too.
+            if short_edge is not None:
+                expected_move = min(expected_move, float(short_edge))
             profit_target = target * expected_move
             evidence_based = True
         else:
-            # Fallback for volume mode and legacy tests/custom objects without
-            # statistical evidence. Relative spread volatility applies once to
-            # each equal-notional leg pair.
+            # Diagnostic range only. Live eligibility requires signed evidence.
             profit_target = max(0.03, target * horizon_vol_bps / 10000.0)
             expected_move = profit_target / target if target > 0 else 0.0
             evidence_based = False
         return {
-            'costUsd': cost, 'profitTargetUsd': profit_target,
+            'costUsd': cost, 'entryCostUsd': entry_cost, 'profitTargetUsd': profit_target,
+            'shortHoldEvidence': short_edge is not None,
             'netTargetUsd': profit_target - cost, 'fundingCreditUsd': funding_credit,
             'takerCostUsd': taker_cost, 'makerCostUsd': maker_cost, 'takerFeeBps': taker_bps, 'exitCostUsd': exit_cost,
             'spreadVolBps': spread_vol_bps, 'horizonVolBps': horizon_vol_bps,
@@ -2735,7 +2746,35 @@ class PaperEngine:
             lo, hi = hi, lo
         return round(random.uniform(lo, hi), 2), lo, hi
 
-    def live_spread_dynamic_target(self, choice, base_usd, account, min_allowed_usd=0.0):
+    def live_spread_entry_block(self, choice, target, econ, st):
+        """Check each candidate without submitting an order or pausing other pairs."""
+        if not choice.get('longEnoughData') or not choice.get('betaStable') or choice.get('structuralBreak'):
+            return 'insufficient stable spread history'
+        if not econ['evidenceBased'] or not econ['shortHoldEvidence'] or econ['expectedEvidenceSamples'] < 3:
+            return 'insufficient directional evidence'
+        # Give a losing pair a holding window to reset after consecutive losses.
+        symbols = {choice['long'], choice['short']}
+        recent = [r for r in st.get('closedPairs', []) if r.get('actualSynced')
+                  and {r.get('long'), r.get('short')} == symbols][-2:]
+        if len(recent) == 2 and all(float(r['netUsd']) < 0 for r in recent):
+            reset_ms = float(self.config['liveSpreadMaxHoldHours']) * 3600000
+            if now_ms() - int(recent[-1]['closeTime']) < reset_ms:
+                return 'two consecutive losses, waiting for next holding window'
+        margin = 0.25 if self.spread_volume_mode() else 0.50
+        floor = max(self.live_spread_exit_buffer_usd(), float(self.config['liveSpreadMinExpectedNetUsd']),
+                    econ['costUsd'] * margin)
+        net = econ['netTargetUsd']
+        if not math.isfinite(net) or net <= 0 or net < floor:
+            return f'expected net ${net:.2f} after costs below ${floor:.2f}'
+        weak = self.live_spread_entry_liquidity_reason(choice, target)
+        if weak:
+            return weak
+        risk = self.live_spread_risk_metrics({**choice, 'targetUsd': target, 'spreadModelVersion': 2})
+        if risk['level2'] or risk['level3'] or risk['volSpike']:
+            return risk.get('cause') or 'pre-entry divergence, liquidity or volatility risk'
+        return None
+
+    def live_spread_dynamic_target(self, choice, base_usd, account, min_allowed_usd=0.0, reserved_usd=0.0):
         target = float(base_usd or 0)
         if target <= 0:
             return 0.0, {'reason': 'zero base size'}
@@ -2772,7 +2811,7 @@ class PaperEngine:
             per_symbol[symbol] = per_symbol.get(symbol, 0.0) + notional
         max_gross = float(self.config.get('maxGrossUsd', 0) or 0)
         if max_gross > 0:
-            target = min(target, max(0.0, (max_gross - gross) / 2.0))
+            target = min(target, max(0.0, (max_gross - gross - reserved_usd) / 2.0))
         max_per = float(self.config.get('maxPerSymbolUsd', 0) or 0)
         if max_per > 0:
             for symbol in (choice.get('long'), choice.get('short')):
@@ -2875,7 +2914,7 @@ class PaperEngine:
             entry = float((pos or {}).get('entry') or mark or 0)
             pnl = (mark - entry) * qty if qty and mark and entry else 0.0
             legs[role] = {'symbol': symbol, 'pos': pos, 'qty': qty, 'mark': mark, 'entry': entry, 'pnl': pnl}
-            current_total += pnl
+            current_total += pnl + float((pos or {}).get('funding') or 0)
             gross += abs(qty) * mark if mark else 0.0
 
         # Position quantities can be reduced before the final close (half de-risk,
@@ -3001,7 +3040,7 @@ class PaperEngine:
     async def live_spread_place_entry(self, st, pair, choice, target_usd):
         first = choice['first']
         first_side = 1 if first == choice.get('long') else -1
-        price, qty = self.live_price_qty(first, first_side, target_usd, reducing=False)
+        price, qty = self.live_price_qty(first, first_side, target_usd, volume_entry=self.spread_volume_mode())
         meta = self.market(first).get('meta') or {}
         if not price or not qty or qty * price < float(meta.get('minNotional') or 0):
             st['cooldownUntil'] = time.time() + 120
@@ -3100,11 +3139,14 @@ class PaperEngine:
         thin_books = bool(target > 0 and any(0 < d < target * thin_mult for d in depths.values()))
         div_t = float(self.config.get('liveSpreadDivergenceBps', 35) or 35)
         extreme_div_t = float(self.config.get('liveSpreadExtremeDivergenceBps', 80) or 80)
-        metrics = self.pair_spread_metrics(long_s, short_s) if long_s and short_s else {}
-        structural_break = bool(metrics.get('structuralBreak'))
         definition = str(pair.get('pairDefinition') or '')
-        first_symbol = definition.split('/')[0] if '/' in definition else long_s
-        orient = 1.0 if long_s == first_symbol else -1.0
+        # Compare against the same regression orientation used at entry, even
+        # when the second symbol in the configured pair is the long leg.
+        first_symbol, second_symbol = long_s, short_s
+        if definition == f'{short_s}/{long_s}':
+            first_symbol, second_symbol = short_s, long_s
+        metrics = self.pair_spread_metrics(first_symbol, second_symbol) if long_s and short_s else {}
+        structural_break = bool(metrics.get('structuralBreak'))
         z_now = float(metrics.get('betaZscore') if metrics.get('betaZscore') is not None else metrics.get('zscore') or 0.0)
         spread_stats_ready = bool(metrics.get('enoughData'))
         invalid_zero_data_entry = (spread_stats_ready and pair.get('entrySpreadDataReady') in (None, False, 'rebased-after-hydration') and int(pair.get('expectedEvidenceSamples') or 0) == 0
@@ -3199,6 +3241,10 @@ class PaperEngine:
 
     def live_spread_dynamic_take_profit(self, pair):
         base = max(0.01, float(self.config.get('liveSpreadTakeProfitUsd', 2.0) or 2.0))
+        if self.spread_volume_mode():
+            # Earlier trigger only. Both executable quotes must still cover
+            # closing fees, adverse movement and the locked-profit buffer.
+            return max(0.01, base * 0.5)
         max_hold = max(0.5, float(self.config.get('liveSpreadMaxHoldHours', 2.0) or 2.0))
         move = self.live_spread_horizon_move_usd(pair, max_hold)
         # Do not lower the user's configured TP in quiet markets. In unstable/high
@@ -3325,7 +3371,7 @@ class PaperEngine:
             entry = float(leg.get('entry') or 0)
             price = float((close_prices or {}).get(role) or leg.get('mark') or 0)
             if qty and entry and price:
-                total += (price - entry) * qty
+                total += (price - entry) * qty + float((leg.get('pos') or {}).get('funding') or 0)
         return total
 
     def live_spread_record_closed(self, st, pair):
@@ -3423,16 +3469,14 @@ class PaperEngine:
 
     def live_spread_aggressive_close_price(self, symbol, buy_close):
         bid, ask = self.best(symbol)
-        mark = self.mark(symbol) or (bid[0] if bid else 0) or (ask[0] if ask else 0)
-        if not mark:
+        mark = self.mark(symbol)
+        if not mark or not bid or not ask or bid[0] >= ask[0]:
             return None
         cap_bps = max(1.0, float(self.config.get('liveSpreadConcurrentCloseSlippageBps', 8.0) or 8.0))
         cap = cap_bps / 10000.0
         if buy_close:
-            touch = ask[0] if ask else mark * (1 + cap)
-            return min(touch * 1.0001, mark * (1 + cap))
-        touch = bid[0] if bid else mark * (1 - cap)
-        return max(touch * 0.9999, mark * (1 - cap))
+            return min(ask[0] * 1.0001, mark * (1 + cap))
+        return max(bid[0] * 0.9999, mark * (1 - cap))
 
     async def live_spread_begin_close(self, st, pair, account, open_orders, reason):
         if pair.get('phase') == 'closing':
@@ -3473,9 +3517,15 @@ class PaperEngine:
         # prices, not merely at the oracle/mark price. If the edge has already
         # faded, do not enter the closing phase at all.
         if self.live_spread_profit_close_reason(reason):
+            if len(close_prices) != 2:
+                return False
             projected = self.live_spread_projected_close_net(pair, legs, close_prices)
             required = self.live_spread_required_profit_close_net(pair, legs)
-            if projected < required:
+            if not math.isfinite(projected) or projected < required:
+                # Throttle diagnostics only. No order was sent and the next
+                # book update may be the profitable execution opportunity.
+                if now_ms() < int(pair.get('profitExitBlockedUntil') or 0):
+                    return False
                 retry_ms = max(10.0, float(self.config.get('liveSpreadProfitRetrySec', 60.0) or 60.0)) * 1000.0
                 pair['profitExitBlockedUntil'] = now_ms() + int(retry_ms)
                 self.log('info', f'LIVE SPREAD profit exit skipped for {pair.get("long")} / {pair.get("short")}: projected net ${projected:.2f} below locked-profit buffer ${required:.2f}')
@@ -3763,8 +3813,9 @@ class PaperEngine:
                         statuses = json.dumps(res.get('statuses') or []).lower()
                         if 'rejected' in statuses or 'triggerfailed' in statuses:
                             raise RuntimeError('hedge rejected: ' + statuses[:180])
-                        econ = pair.get('economics') or {}
-                        cost = float(econ.get('exitCostUsd') or econ.get('costUsd') or (hedge_notional * self.taker_fee_bps(hedge) / 10000 + first_notional * self.taker_fee_bps(first) / 10000))
+                        # Use filled notional for partial entries. The exchange
+                        # entry prices already include hedge slippage.
+                        cost = (hedge_notional * self.taker_fee_bps(hedge) + first_notional * float(self.config.get('makerFeeBps', 0))) / 10000
                         pair.update({'phase': 'hedging', 'hedgeOrderId': res.get('orderId'), 'hedgeStartedAt': now_ms(), 'hedgeQty': hqty, 'estCostsUsd': cost})
                         self.log('trade', f'LIVE SPREAD hedge {"long" if hedge_buy else "short"} {hedge} {hqty:.8f} with market order')
                     except Exception as e:
@@ -3795,7 +3846,7 @@ class PaperEngine:
                     continue
                 if action_age >= max(10.0, float(self.config.get('liveMmRequoteSec', 8)) * 2) and int(pair.get('entryRepriceCount') or 0) < 3:
                     await self.live_spread_cancel_entry(pair)
-                    price, qty2 = self.live_price_qty(first, int(pair.get('firstSide') or 1), float(pair.get('targetUsd') or 0), reducing=False)
+                    price, qty2 = self.live_price_qty(first, int(pair.get('firstSide') or 1), float(pair.get('targetUsd') or 0), volume_entry=self.spread_volume_mode())
                     if price and qty2:
                         try:
                             res = await self.live_trader.place_limit(first, int(pair.get('firstSide') or 1) > 0, qty2, price, reduce_only=False, tif='ALO')
@@ -3899,9 +3950,7 @@ class PaperEngine:
                         self.log('info', f'LIVE SPREAD emergency wick recovered for {pair.get("long")} / {pair.get("short")}; pair remains open')
                     for key in ('emergencySince', 'emergencyStartNet', 'emergencyReason'):
                         pair.pop(key, None)
-                    if now_ms() < int(pair.get('profitExitBlockedUntil') or 0):
-                        pass
-                    elif net >= take_profit:
+                    if net >= take_profit:
                         await self.live_spread_begin_close(st, pair, account, open_orders, f'take-profit net ${net:.2f} after costs / dynamic target ${take_profit:.2f}')
                     elif float(pair.get('bestNetUsd') or 0) >= max(take_profit * 0.65, self.live_spread_required_profit_close_net(pair, legs) * 1.35) and net >= self.live_spread_required_profit_close_net(pair, legs) and net <= float(pair.get('bestNetUsd') or 0) * 0.45:
                         await self.live_spread_begin_close(st, pair, account, open_orders, f'MFE giveback close net ${net:.2f} from best ${float(pair.get("bestNetUsd") or 0):.2f}')
@@ -3911,7 +3960,7 @@ class PaperEngine:
                         await self.live_spread_begin_close(st, pair, account, open_orders, f'volatility positive net ${net:.2f} after costs')
                     elif age_hours >= max_hold_hours and net >= float(self.config.get('liveSpreadTimeStopMinProfitUsd', 0.5) or 0.5):
                         await self.live_spread_begin_close(st, pair, account, open_orders, f'time stop positive net ${net:.2f} after {age_hours:.1f}h')
-                    elif risk.get('level2') or margin_risk.get('level2'):
+                    if pair.get('phase') == 'open' and (risk.get('level2') or margin_risk.get('level2')):
                         reason_bits = []
                         if risk.get('level2'):
                             reason_bits.append(f'leg divergence/liquidity risk: {risk.get("divergenceBps", 0):.0f}bps' + ((": " + str(risk.get("cause"))) if risk.get("cause") else ""))
@@ -4008,43 +4057,32 @@ class PaperEngine:
             return
         if lv.get('lastError') == 'spread group pair slots full':
             lv['lastError'] = None
-        choice = self.live_spread_choice(exclude=used, allowed_groups=allowed_groups)
-        if not choice:
+        choices = self.live_spread_choice(exclude=used, allowed_groups=allowed_groups, ranked=True)
+        if not choices:
             return
         base_target, min_leg_usd, max_leg_usd = self.live_spread_random_leg_usd()
-        target, sizing = self.live_spread_dynamic_target(choice, base_target, account, min_allowed_usd=min_leg_usd)
-        if target <= 0:
-            lv['lastError'] = 'spread entry blocked: ' + str(sizing.get('reason') or 'dynamic size unavailable')
+        # Reserve unfilled legs until the account reflects their exposure.
+        reserved = sum(float(p.get('targetUsd') or 0) for p in pairs if p.get('phase') == 'hedging')
+        reserved += sum(2 * float(p.get('targetUsd') or 0) for p in pairs if p.get('phase') == 'entry')
+        blocked = []
+        for choice in choices:
+            target, sizing = self.live_spread_dynamic_target(
+                choice, base_target, account, min_allowed_usd=min_leg_usd, reserved_usd=reserved)
+            if target <= 0:
+                blocked.append(sizing.get('reason') or 'dynamic size unavailable')
+                continue
+            econ = self.live_spread_expected_economics(choice, target)
+            reason = self.live_spread_entry_block(choice, target, econ, st)
+            if reason:
+                blocked.append(f"{choice['pairDefinition']}: {reason}")
+                continue
+            break
+        else:
+            lv['lastError'] = 'spread entry blocked: ' + blocked[0]
+            st['cooldownUntil'] = time.time() + (15 if self.spread_volume_mode() else 30)
+            self.log('info', 'LIVE SPREAD ' + lv['lastError'])
             return
-        weak_liquidity = self.live_spread_entry_liquidity_reason(choice, target)
-        if weak_liquidity:
-            st['cooldownUntil'] = time.time() + 240
-            self.log('info', 'LIVE SPREAD entry blocked by weak liquidity/spike filter: ' + weak_liquidity)
-            return
-        entry_risk = self.live_spread_risk_metrics({'long': choice.get('long'), 'short': choice.get('short'), 'targetUsd': target, 'correlation': choice.get('correlation')})
-        if entry_risk.get('level2') or entry_risk.get('volSpike'):
-            st['cooldownUntil'] = time.time() + 240
-            reasons = []
-            if entry_risk.get('divergenceBps', 0) >= float(self.config.get('liveSpreadDivergenceBps', 35) or 35):
-                reasons.append(f'15m leg divergence {entry_risk.get("divergenceBps", 0):.0f}bps')
-            if entry_risk.get('thinBooks'):
-                reasons.append('thin visible books')
-            if entry_risk.get('volSpike'):
-                reasons.append('volatility spike')
-            self.log('info', 'LIVE SPREAD entry blocked by pre-entry risk gate: ' + ' + '.join(reasons))
-            return
-        econ = self.live_spread_expected_economics(choice, target)
-        configured_min_expected = float(self.config.get('liveSpreadMinExpectedNetUsd', 0.02) or 0)
-        # Positive expected value must survive estimation uncertainty. Require at
-        # least a 50% margin over modeled round-trip cost even when the user sets
-        # the absolute floor to zero; otherwise one cent of noisy model edge could
-        # justify a pair with dollars of tail risk.
-        uncertainty_cost_mult = 0.25 if self.spread_volume_mode() else 0.50
-        min_expected = max(configured_min_expected, float(econ.get('costUsd') or 0) * uncertainty_cost_mult)
-        if float(econ.get('netTargetUsd') or 0) < min_expected:
-            st['cooldownUntil'] = time.time() + 300
-            self.log('info', f'LIVE SPREAD entry blocked: expected net ${econ.get("netTargetUsd", 0):.2f} after costs below ${min_expected:.2f} uncertainty-adjusted minimum')
-            return
+        lv['lastError'] = None
         pair = {'pairId': f'sp-{now_ms()}-{len(pairs)+1}', 'phase': 'idle', 'economics': econ, 'sizing': sizing, 'pairGroup': choice.get('pairGroup'), 'randomMinLegUsd': min_leg_usd, 'randomMaxLegUsd': max_leg_usd, 'correlation': choice.get('correlation'), 'hedgeFeeBps': choice.get('hedgeFeeBps'), 'pairDefinition': choice.get('pairDefinition'), 'regimeMode': choice.get('regimeMode'), 'spreadZScore': choice.get('spreadZScore'), 'spreadDriftZ': choice.get('spreadDriftZ'), 'meanReversion': choice.get('meanReversion'), 'volRatio': choice.get('volRatio'), 'volExpansion': choice.get('volExpansion'), 'spreadVolBps': choice.get('spreadVolBps'), 'betaSpreadVolBps': choice.get('betaSpreadVolBps'), 'beta': choice.get('beta'), 'betaZscore': choice.get('betaZscore'), 'structuralBreak': choice.get('structuralBreak'), 'structuralBreakZ': choice.get('structuralBreakZ'), 'spreadShortDriftZ': choice.get('spreadShortDriftZ'), 'expectedEvidenceZ': choice.get('expectedEvidenceZ'), 'expectedEvidenceSamples': choice.get('expectedEvidenceSamples'), 'expectedEvidenceWinRate': choice.get('expectedEvidenceWinRate'), 'conditionalReversionMeanZ': choice.get('conditionalReversionMeanZ'), 'conditionalContinuationMeanZ': choice.get('conditionalContinuationMeanZ'), 'betaStable': choice.get('betaStable'), 'residualBetaGap': choice.get('residualBetaGap'), 'spreadModelVersion': 2, 'entrySpreadDataReady': True}
         if float(sizing.get('sizeFactor') or 1) < 0.999:
             self.log('info', f'LIVE SPREAD dynamic size reduced to ${target:.2f} for liquidity/volatility/exposure')
